@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <vector>
 
 namespace ucache {
@@ -80,11 +81,18 @@ class IOBackend {
   virtual int link(const std::string& from, const std::string& to);
   // Remove an empty directory; negative -errno on failure. POSIX by default.
   virtual int rmdir(const std::string& path);
+  // One read into several buffers, filled in order from `offset`: bytes read or -errno. By default
+  // one pread per buffer (so a backend that overrides pread alone sees every read); RealIO makes
+  // it one preadv.
+  virtual int64_t preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t offset);
 
   // Complete pwrite loop: retries short writes; negative -errno on failure.
   int64_t pwriteFull(int fd, const void* buf, uint64_t count, uint64_t offset);
   // Complete pread loop; returns bytes read (may be < count only at EOF).
   int64_t preadFull(int fd, void* buf, uint64_t count, uint64_t offset);
+  // Complete preadv loop over `iov` (which it advances past what a short read gave); returns bytes
+  // read (fewer than asked only at EOF) or -errno.
+  int64_t preadvFull(int fd, struct iovec* iov, int iovcnt, uint64_t offset);
 };
 
 // POSIX passthrough.
@@ -105,6 +113,7 @@ class RealIO : public IOBackend {
   int listDir(const std::string& path, std::vector<std::string>& names) override;
   int spaceInfo(const std::string& path, uint64_t& availBytes, uint64_t& totalBytes) override;
   int punchHole(int fd, uint64_t offset, uint64_t length) override;
+  int64_t preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t offset) override;
 
   static IOBackend& instance();
 };

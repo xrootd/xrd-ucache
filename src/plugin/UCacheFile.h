@@ -186,6 +186,18 @@ struct HandleState {
   // layout itself). HANDLE-STABLE like the layout.
   std::shared_ptr<const ColdMap> coldMap;
   bool coldMapChosen = false; // guarded by mu
+  // With `cold`: the last record a request of this handle read from the file's slot store and
+  // served only in part (cut by the request's edge), checked, with where it lies in the store: a
+  // sequential reader's next request starts where that one ended and is served the rest of it from
+  // here, not read and checked again. Used only while the store holds that same record. Under
+  // coldEdgeMu.
+  struct ColdEdge {
+    uint64_t storeId = 0, off = 0;
+    uint32_t slot = 0, len = 0, crc = 0;
+    std::shared_ptr<const std::vector<uint8_t>> rec;
+  };
+  std::mutex coldEdgeMu;
+  ColdEdge coldEdge;
   // max_read_fraction (ReadRule.h), set with the entry: null when no rule
   // applies. Shared by every handle of the file in the process.
   std::shared_ptr<ReadRule> rule;

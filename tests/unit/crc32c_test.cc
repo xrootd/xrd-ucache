@@ -2,6 +2,7 @@
 
 #include "TestUtil.h"
 #include <gtest/gtest.h>
+#include <vector>
 
 using namespace ucache;
 
@@ -43,4 +44,30 @@ TEST(Crc32c, HwAndSwAgree) {
   for (int shift = 0; shift < 8; ++shift)
     EXPECT_EQ(detail::crc32cHw(0, buf.data() + shift, 900),
               detail::crc32cSw(0, buf.data() + shift, 900));
+}
+
+// The hardware path computes blocks of three parts side by side and joins them (three parts of
+// 8192 bytes, then of 256): every length around those blocks' edges, from every alignment, and
+// chained from a state other than 0, must give the software path's value.
+TEST(Crc32c, HwThreeWayAgreesAtEveryEdge) {
+  if (!detail::crc32cHwAvailable())
+    GTEST_SKIP() << "no hardware CRC32C in this build";
+  auto buf = test::randomBytes(3 * 3 * 8192 + 4 * 768 + 64, 7);
+  std::vector<size_t> lens;
+  for (size_t base : {size_t{0}, size_t{768}, size_t{3 * 8192}, size_t{2 * 3 * 8192}})
+    for (size_t extra = 0; extra < 3 * 768 + 24; ++extra)
+      lens.push_back(base + extra);
+  for (int shift = 0; shift < 8; ++shift)
+    for (size_t n : lens) {
+      if (shift + n > buf.size())
+        continue;
+      const uint8_t* p = buf.data() + shift;
+      ASSERT_EQ(detail::crc32cHw(0, p, n), detail::crc32cSw(0, p, n)) << shift << " " << n;
+      ASSERT_EQ(detail::crc32cHw(0x12345678u, p, n), detail::crc32cSw(0x12345678u, p, n))
+          << shift << " " << n;
+    }
+  // All zeros and all ones, where a join that drops a state's bits would still look plausible.
+  std::vector<uint8_t> z(3 * 8192 * 2 + 100, 0), o(3 * 8192 * 2 + 100, 0xFF);
+  EXPECT_EQ(detail::crc32cHw(0, z.data(), z.size()), detail::crc32cSw(0, z.data(), z.size()));
+  EXPECT_EQ(detail::crc32cHw(0, o.data(), o.size()), detail::crc32cSw(0, o.data(), o.size()));
 }

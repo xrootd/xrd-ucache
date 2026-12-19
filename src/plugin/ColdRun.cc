@@ -929,6 +929,10 @@ struct ColdRequest : std::enable_shared_from_this<ColdRequest> {
     // (its fSeekKey, as served), and must be the one the map names.
     uint64_t seekAs = 0;
     uint32_t expectLen = 0, expectCrc = 0;
+    // Its whole record read from the store straight to `dest` and checked there
+    // (readStored): `inPlaceBytes` of record served, the rest padding.
+    bool inPlace = false;
+    uint64_t inPlaceBytes = 0;
   };
   std::vector<SlotPiece> slotPieces;
   struct OrigPiece {
@@ -1016,10 +1020,16 @@ struct ColdRequest : std::enable_shared_from_this<ColdRequest> {
     }
   }
   void finish();
-  // The stored records this request's pieces need, read in as few reads as
-  // the store allows (neighbours together), into `mine`'s copies in memory;
-  // a record that fails its check is left for copySlot, which drops it.
-  void readStoredTogether(std::unordered_map<uint32_t, ColdFill::Where>& mine);
+  // The stored records this request's pieces need, in as few reads as the store allows (records
+  // that lie together in one read), each checked where it lands: a record a piece takes whole
+  // straight to the reader's buffer (inPlace), with no copy of uCache's own; one a piece takes in
+  // part (cut by the request's edge, or in several pieces) to `mine`'s copy in memory, which
+  // copySlot serves from. A record that fails its check is left for copySlot, which reads it
+  // again on its own and drops it if it fails again.
+  void readStored(std::unordered_map<uint32_t, ColdFill::Where>& mine);
+  // The record the handle's last request served in part (HandleState::coldEdge), for a piece of
+  // this one in the same record while the store still holds it: taken from memory, not read again.
+  void useEdge(std::unordered_map<uint32_t, ColdFill::Where>& mine);
   // Serve the same chunks again from the start (a slot fell through).
   void again(bool mayParkAgain, int retryS = 0);
 };
@@ -1043,9 +1053,11 @@ void servePage(const uint8_t* page, uint32_t pageLen, uint64_t from, uint64_t le
 // absent again, and serving the request again fetches it -- unless `fatal`
 // is set, and the request fails. `noMemory`, when given, is set when that was
 // for want of memory (a stored page's decoder): this process's, not the copy's.
-bool copySlot(ColdFill& cf, uint32_t i, uint64_t from, uint64_t len, char* dest,
-              uint64_t& recBytes, const ColdFill::Where* held, bool mapped, bool& fatal, uint64_t seekAs = 0, uint32_t expectLen = 0,
-              uint32_t expectCrc = 0, bool* noMemory = nullptr) {
+// `readOut`, when given, receives the record and its store entry when this read it from the store.
+bool copySlot(ColdFill& cf, uint32_t i, uint64_t from, uint64_t len, char* dest, uint64_t& recBytes,
+              const ColdFill::Where* held, bool mapped, bool& fatal, uint64_t seekAs = 0,
+              uint32_t expectLen = 0, uint32_t expectCrc = 0, bool* noMemory = nullptr,
+              ColdFill::Where* readOut = nullptr) {
   recBytes = 0;
   ColdFill::Where w;
   if (held) {
@@ -1095,6 +1107,10 @@ bool copySlot(ColdFill& cf, uint32_t i, uint64_t from, uint64_t len, char* dest,
       stats.replicaReadSize.add(buf->size());
     }
     rec = buf;
+    if (readOut) {
+      *readOut = w;
+      readOut->mem = rec;
+    }
   }
   if (seekAs) {
     // At a compact map's address: exactly the record the map names, with its
@@ -1225,12 +1241,25 @@ void ColdRequest::again(bool mayParkAgain, int retryAfterS) {
 constexpr uint64_t kStoredRunBytes = 1ull << 20;
 constexpr uint64_t kStoredRunGap = 64ull << 10;
 
-void ColdRequest::readStoredTogether(std::unordered_map<uint32_t, ColdFill::Where>& mine) {
-  std::vector<uint32_t> slots;
+void ColdRequest::readStored(std::unordered_map<uint32_t, ColdFill::Where>& mine) {
+  std::unordered_map<uint32_t, int> uses; // a slot in several pieces is read once, to memory
+  for (const auto& p : slotPieces)
+    if (!p.served)
+      ++uses[p.slot];
+  const bool mapped = st->coldMap != nullptr;
+  // Per record read: the piece it lands in whole (inPlace), or none (to memory).
+  struct Want {
+    uint32_t slot;
+    ColdFill::Where w;
+    size_t piece; // SIZE_MAX: to memory
+    std::shared_ptr<std::vector<uint8_t>> buf;
+  };
+  std::vector<Want> want;
   std::vector<SlotEntry> es;
-  std::vector<ColdFill::Where> ws;
-  std::unordered_set<uint32_t> seen; // a slot in several pieces: read once
-  for (const auto& p : slotPieces) {
+  std::vector<uint8_t*> dest;
+  std::unordered_set<uint32_t> seen;
+  for (size_t k = 0; k < slotPieces.size(); ++k) {
+    const auto& p = slotPieces[k];
     if (p.served || !seen.insert(p.slot).second)
       continue;
     ColdFill::Where w;
@@ -1240,33 +1269,91 @@ void ColdRequest::readStoredTogether(std::unordered_map<uint32_t, ColdFill::Wher
     else if (!cf->where(p.slot, w))
       continue;
     if (w.mem || !w.inStore || w.e.kind == SlotEntry::kKept || !w.e.len)
-      continue; // in memory, kept as stored, or not in the store: as before
-    slots.push_back(p.slot);
+      continue; // in memory, kept as stored, or not in the store: copySlot, as before
+    // Whole, to the reader's buffer: a TTree's record (an RNTuple's reader is served the page
+    // decoded), in this one piece from its start, the piece no longer than the slot.
+    bool whole = !cf->rnt && uses[p.slot] == 1 && p.from == 0 && p.len >= w.e.len;
+    if (whole) {
+      const tp::FillSlot& fs = cf->slot(p.slot);
+      if (p.len > fs.vLen)
+        whole = false;
+      else if (p.seekAs) // a compact map's address: the record it names, or copySlot fails it
+        whole = w.e.len == p.expectLen && w.e.crc == p.expectCrc && p.len == w.e.len;
+      else if (const uint32_t c = mapped ? cf->committedLen(p.slot, fs) : 0;
+               c && c != w.e.len && p.len < fs.vLen)
+        whole = false; // a mixed map stating another length: copySlot fails the read
+    }
+    Want x{p.slot, w, whole ? k : SIZE_MAX, nullptr};
+    if (!whole)
+      x.buf = std::make_shared<std::vector<uint8_t>>(w.e.len);
     es.push_back(w.e);
-    ws.push_back(std::move(w));
+    dest.push_back(whole ? reinterpret_cast<uint8_t*>(p.dest) : x.buf->data());
+    want.push_back(std::move(x));
   }
-  if (es.size() < 2)
-    return; // one record: copySlot reads it as it always has
+  if (want.empty())
+    return;
   Stats* stats = st->store ? &st->store->stats() : nullptr;
-  std::vector<std::vector<uint8_t>> got;
   std::vector<char> ok;
-  const uint64_t fellBack = cf->store->readRecords(es, got, ok, kStoredRunBytes, kStoredRunGap,
-                         [stats](uint64_t us, uint64_t bytes) {
-                           if (!stats)
-                             return;
-                           stats->replicaReads.fetch_add(1, std::memory_order_relaxed);
-                           stats->replicaReadBytes.fetch_add(bytes, std::memory_order_relaxed);
-                           stats->replicaReadSize.add(bytes);
-                           stats->slotReadUs.add(us);
-                         });
-  if (stats && fellBack)
-    stats->slotReadFallbacks.fetch_add(fellBack, std::memory_order_relaxed);
-  for (size_t i = 0; i < es.size(); ++i) {
-    if (!ok[i])
-      continue; // copySlot reads it alone, and drops it if it fails again
-    ColdFill::Where w = std::move(ws[i]);
-    w.mem = std::make_shared<const std::vector<uint8_t>>(std::move(got[i]));
-    mine[slots[i]] = std::move(w);
+  const uint64_t failedRuns = cf->store->readRecordsInto(
+      es, dest, ok, kStoredRunBytes, kStoredRunGap, [stats](uint64_t us, uint64_t bytes) {
+        if (!stats)
+          return;
+        stats->replicaReads.fetch_add(1, std::memory_order_relaxed);
+        stats->replicaReadBytes.fetch_add(bytes, std::memory_order_relaxed);
+        stats->replicaReadSize.add(bytes);
+        stats->slotReadUs.add(us);
+      });
+  if (stats && failedRuns)
+    stats->slotReadFallbacks.fetch_add(failedRuns, std::memory_order_relaxed);
+  for (size_t m = 0; m < want.size(); ++m) {
+    if (!ok[m])
+      continue; // read again on its own by copySlot, which drops it if it fails again
+    Want& x = want[m];
+    if (x.piece == SIZE_MAX) {
+      x.w.mem = std::move(x.buf);
+      mine[x.slot] = std::move(x.w);
+      continue;
+    }
+    auto& p = slotPieces[x.piece];
+    const uint64_t recLen = es[m].len;
+    if (p.seekAs) {
+      // Its fSeekKey states the address read, as copySlot's copy does.
+      uint8_t head[64];
+      const size_t hn = static_cast<size_t>(std::min<uint64_t>(recLen, sizeof head));
+      std::memcpy(head, p.dest, hn);
+      if (!tp::patchKeySeek(head, hn, p.seekAs))
+        continue; // copySlot fails the read
+      std::memcpy(p.dest, head, hn);
+    } else if (p.len > recLen) {
+      std::memset(p.dest + recLen, 0, p.len - recLen); // the slot's padding
+    }
+    p.inPlace = true;
+    p.inPlaceBytes = p.seekAs ? p.len : recLen;
+  }
+}
+
+void ColdRequest::useEdge(std::unordered_map<uint32_t, ColdFill::Where>& mine) {
+  HandleState::ColdEdge edge;
+  {
+    std::lock_guard<std::mutex> g(st->coldEdgeMu);
+    edge = st->coldEdge;
+  }
+  if (!edge.rec || edge.storeId != cf->store->header().storeId)
+    return;
+  for (const auto& p : slotPieces) {
+    if (p.served || p.slot != edge.slot)
+      continue;
+    ColdFill::Where w;
+    auto h = mine.find(p.slot);
+    if (h != mine.end())
+      w = h->second;
+    else if (!cf->where(p.slot, w))
+      return;
+    if (w.mem || !w.inStore || w.e.off != edge.off || w.e.len != edge.len || w.e.crc != edge.crc)
+      return; // in memory already, or the store holds another record now
+    w.mem = edge.rec;
+    mine[p.slot] = std::move(w);
+    return;
   }
 }
 
@@ -1373,8 +1460,10 @@ void ColdRequest::finish() {
     std::lock_guard<std::mutex> g(emu);
     mine.swap(held);
   }
-  if (!lost && cf->store)
-    readStoredTogether(mine);
+  if (!lost && cf->store) {
+    useEdge(mine);
+    readStored(mine);
+  }
   // Every piece is tried, not only up to the first that fails: each failing
   // slot is forgotten (and a kept original's bad pages demoted), so the retry
   // fetches them all at once. Stopping at the first let a request with several
@@ -1382,6 +1471,8 @@ void ColdRequest::finish() {
   bool fatal = false;
   bool noMemory = false;    // a stored page not decoded for want of memory (copySlot)
   bool dataFailure = false; // a piece not had for another reason: a data failure
+  // The last piece served in part from a record of the store: kept for the handle's next request.
+  HandleState::ColdEdge edge;
   if (!lost)
     for (const auto& p : slotPieces) {
       uint64_t rec = 0;
@@ -1389,17 +1480,37 @@ void ColdRequest::finish() {
         (std::binary_search(fetched.begin(), fetched.end(), p.slot) ? fillRec : replicaRec) += p.len;
         continue;
       }
+      if (p.inPlace) { // read and checked in the reader's buffer
+        (std::binary_search(fetched.begin(), fetched.end(), p.slot) ? fillRec : replicaRec) +=
+            p.inPlaceBytes;
+        continue;
+      }
       auto h = mine.find(p.slot);
       bool pieceNoMemory = false;
-      if (!copySlot(*cf, p.slot, p.from, p.len, p.dest, rec,
-                    h == mine.end() ? nullptr : &h->second, st->coldMap != nullptr, fatal,
-                    p.seekAs, p.expectLen, p.expectCrc, &pieceNoMemory)) {
+      ColdFill::Where readNow;
+      if (!copySlot(*cf, p.slot, p.from, p.len, p.dest, rec, h == mine.end() ? nullptr : &h->second,
+                    st->coldMap != nullptr, fatal, p.seekAs, p.expectLen, p.expectCrc,
+                    &pieceNoMemory, &readNow)) {
         lost = true; // a record failed its check, or a kept original is gone, or no memory
         (pieceNoMemory ? noMemory : dataFailure) = true;
         continue;
       }
       (std::binary_search(fetched.begin(), fetched.end(), p.slot) ? fillRec : replicaRec) += rec;
+      const ColdFill::Where* from = readNow.mem ? &readNow : h == mine.end() ? nullptr : &h->second;
+      if (cf->store && from && from->mem && from->inStore && from->e.kind != SlotEntry::kKept &&
+          from->e.len == from->mem->size() && (p.from > 0 || p.from + p.len < from->e.len)) {
+        edge.storeId = cf->store->header().storeId;
+        edge.off = from->e.off;
+        edge.slot = p.slot;
+        edge.len = from->e.len;
+        edge.crc = from->e.crc;
+        edge.rec = from->mem;
+      }
     }
+  if (!lost && edge.rec) {
+    std::lock_guard<std::mutex> g(st->coldEdgeMu);
+    st->coldEdge = std::move(edge);
+  }
   if (lost) {
     // A request that waited for another's fetch is served again as often as that one may be made
     // again (it moves up to kReadMaxAttempts times): each failure of the owner costs it an attempt.

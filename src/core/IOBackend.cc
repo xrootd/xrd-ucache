@@ -46,6 +46,50 @@ int64_t IOBackend::preadFull(int fd, void* buf, uint64_t count, uint64_t offset)
   return static_cast<int64_t>(done);
 }
 
+int64_t IOBackend::preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t offset) {
+  int64_t done = 0;
+  for (int i = 0; i < iovcnt; ++i) {
+    const int64_t n = pread(fd, iov[i].iov_base, iov[i].iov_len, offset + done);
+    if (n < 0)
+      return done ? done : n;
+    done += n;
+    if (static_cast<uint64_t>(n) < iov[i].iov_len)
+      break; // short: the caller asks again for the rest
+  }
+  return done;
+}
+
+int64_t IOBackend::preadvFull(int fd, struct iovec* iov, int iovcnt, uint64_t offset) {
+  uint64_t done = 0;
+  while (iovcnt > 0) {
+    if (iov->iov_len == 0) {
+      ++iov;
+      --iovcnt;
+      continue;
+    }
+    const int64_t n = preadv(fd, iov, iovcnt, offset + done);
+    if (n < 0) {
+      if (n == -EINTR)
+        continue;
+      return n;
+    }
+    if (n == 0)
+      break; // EOF
+    done += static_cast<uint64_t>(n);
+    uint64_t left = static_cast<uint64_t>(n);
+    while (iovcnt > 0 && left >= iov->iov_len) {
+      left -= iov->iov_len;
+      ++iov;
+      --iovcnt;
+    }
+    if (iovcnt > 0 && left) {
+      iov->iov_base = static_cast<uint8_t*>(iov->iov_base) + left;
+      iov->iov_len -= left;
+    }
+  }
+  return static_cast<int64_t>(done);
+}
+
 namespace {
 inline int retErrno(int r) { return r < 0 ? -errno : r; }
 inline int64_t retErrno64(int64_t r) { return r < 0 ? -errno : r; }
@@ -57,6 +101,9 @@ int RealIO::open(const std::string& path, int flags, mode_t mode) {
 int RealIO::close(int fd) { return retErrno(::close(fd)); }
 int64_t RealIO::pread(int fd, void* buf, uint64_t count, uint64_t offset) {
   return retErrno64(::pread(fd, buf, count, offset));
+}
+int64_t RealIO::preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t offset) {
+  return retErrno64(::preadv(fd, iov, iovcnt, static_cast<off_t>(offset)));
 }
 int64_t RealIO::pwrite(int fd, const void* buf, uint64_t count, uint64_t offset) {
   return retErrno64(::pwrite(fd, buf, count, offset));

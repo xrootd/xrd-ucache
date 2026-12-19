@@ -534,8 +534,8 @@ file, read "page" wherever these say "basket".
   (damage on the cache disk, or a torn write): each is dropped and converted
   again from the origin, and the read that met it is served again.
 - `slot_read_fallbacks` — reads of neighbouring stored records (joined into one
-  read of at most 1 MiB) that failed or came back short, and were read again one
-  record at a time. Nonzero means a cache disk returning errors.
+  read of at most 1 MiB) that failed or came back short, whose records were read
+  again one at a time. Nonzero means a cache disk returning errors.
 - `slot_pages_decoded` — RNTuple pages decoded from their stored record to be
   served. A page converted for the request that asked for it is served from the
   conversion's own decoded copy and is not counted, so a first pass counts here
@@ -618,10 +618,15 @@ reading was re-reading, and what the cache disk was asked to do.
 
 - Replica-tier reads: `replica_bytes_served` / `replica_reads` /
   `replica_read_bytes` — bytes served from slot-store records, the physical
-  `.slots` preads that delivered them, and the bytes those preads moved (the
+  `.slots` reads that delivered them, and the bytes those reads moved (the
   replica-tier analogue of the byte-tier trio; `replica_read_bytes` ≥
-  `replica_bytes_served` because whole records are read and verified, and a
-  record read for two different user reads counts twice).
+  `replica_bytes_served`: whole records are read and verified, records that lie
+  near each other in the store are read in one read with the bytes between them,
+  and a record read for two different user reads counts twice -- except the
+  record a request serves only in part at its end, which the same handle's next
+  request, starting where that one ended, is served the rest of from memory).
+  A record a request takes whole is read straight into the reader's buffer and
+  verified there.
 - Pass-through and vector reads: `relay_bytes` — pure pass-through, the cache
   never touched them (copies included: see `copier_handles`; files read directly
   too: see `direct_read_files`); `readv_chunks` /

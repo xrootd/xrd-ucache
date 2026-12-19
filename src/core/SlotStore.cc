@@ -530,79 +530,66 @@ bool SlotStore::readRecord(const SlotEntry& e, std::vector<uint8_t>& out) {
   return recordCrc(hdr_.storeId, e.slot, out.data(), out.size()) == e.crc;
 }
 
-uint64_t SlotStore::readRecords(const std::vector<SlotEntry>& es,
-                                std::vector<std::vector<uint8_t>>& out, std::vector<char>& ok,
-                                uint64_t maxRun, uint64_t maxGap,
-                                const std::function<void(uint64_t, uint64_t)>& onRead) {
+uint64_t SlotStore::readRecordsInto(const std::vector<SlotEntry>& es,
+                                    const std::vector<uint8_t*>& dest, std::vector<char>& ok,
+                                    uint64_t maxRun, uint64_t maxGap,
+                                    const std::function<void(uint64_t, uint64_t)>& onRead) {
   const size_t n = es.size();
-  out.assign(n, {});
   ok.assign(n, 0);
   std::vector<size_t> ord;
   ord.reserve(n);
   for (size_t i = 0; i < n; ++i)
-    if (es[i].kind != SlotEntry::kKept && es[i].len)
+    if (es[i].kind != SlotEntry::kKept && es[i].len && dest[i])
       ord.push_back(i);
   std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return es[a].off < es[b].off; });
-  auto timed = [&](uint64_t bytes, const std::function<bool()>& read) {
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool r = read();
-    if (onRead)
-      onRead(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                       std::chrono::steady_clock::now() - t0)
-                                       .count()),
-             bytes);
-    return r;
-  };
-  auto alone = [&](size_t i) {
-    ok[i] = timed(es[i].len, [&] { return readRecord(es[i], out[i]); }) ? 1 : 0;
-  };
-  std::unique_ptr<uint8_t[]> buf; // not zero-filled: every byte used is read first
-  uint64_t bufLen = 0;
-  uint64_t fellBack = 0;
+  // At most this many buffers in one call (POSIX promises 16; Linux and macOS take 1024).
+  constexpr size_t kMaxIov = 1024;
+  std::unique_ptr<uint8_t[]> gap; // the bytes between two records of a run: read, never used
+  uint64_t gapLen = 0;
+  std::vector<struct iovec> iov;
+  uint64_t failed = 0;
   for (size_t k = 0; k < ord.size();) {
     const SlotEntry& first = es[ord[k]];
     const uint64_t start = first.off;
     uint64_t end = first.off + first.len;
+    iov.clear();
+    iov.push_back({dest[ord[k]], first.len});
     size_t j = k + 1;
-    if (first.len <= maxRun)
-      for (; j < ord.size(); ++j) {
-        const SlotEntry& e = es[ord[j]];
-        // Overlapping or repeated offsets are not merged: each is read alone.
-        if (e.off < end || e.off - end > maxGap || e.off + e.len - start > maxRun)
-          break;
-        end = e.off + e.len;
+    for (; j < ord.size() && iov.size() + 2 <= kMaxIov; ++j) {
+      const SlotEntry& e = es[ord[j]];
+      // Overlapping or repeated offsets are not merged: each is read on its own.
+      if (e.off < end || e.off - end > maxGap || e.off + e.len - start > maxRun)
+        break;
+      if (e.off > end) {
+        if (e.off - end > gapLen) {
+          gapLen = std::max<uint64_t>(e.off - end, maxGap);
+          gap.reset(new uint8_t[gapLen]);
+        }
+        iov.push_back({gap.get(), e.off - end});
       }
-    if (j == k + 1) {
-      alone(ord[k]);
-      ++k;
-      continue;
+      iov.push_back({dest[ord[j]], e.len});
+      end = e.off + e.len;
     }
     const uint64_t len = end - start;
-    if (len > bufLen) {
-      buf.reset(new uint8_t[len]);
-      bufLen = len;
-    }
-    const bool got = timed(len, [&] {
-      return io_.preadFull(fd_, buf.get(), len, start) == static_cast<int64_t>(len);
-    });
-    if (!got)
-      ++fellBack;
-    for (size_t m = k; m < j; ++m) {
-      const size_t i = ord[m];
-      const SlotEntry& e = es[i];
-      if (!got) {
-        alone(i); // the run's read failed: each record on its own
-        continue;
-      }
-      const uint8_t* p = buf.get() + (e.off - start);
-      if (recordCrc(hdr_.storeId, e.slot, p, e.len) == e.crc) {
-        out[i].assign(p, p + e.len);
-        ok[i] = 1;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool got = io_.preadvFull(fd_, iov.data(), static_cast<int>(iov.size()), start) ==
+                     static_cast<int64_t>(len);
+    if (onRead)
+      onRead(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count()),
+             len);
+    if (!got) {
+      ++failed;
+    } else {
+      for (size_t m = k; m < j; ++m) {
+        const size_t i = ord[m];
+        ok[i] = recordCrc(hdr_.storeId, es[i].slot, dest[i], es[i].len) == es[i].crc ? 1 : 0;
       }
     }
     k = j;
   }
-  return fellBack;
+  return failed;
 }
 
 bool SlotStore::readBlob(std::vector<uint8_t>& out) {

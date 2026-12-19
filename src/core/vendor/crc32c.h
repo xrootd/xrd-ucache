@@ -1,7 +1,8 @@
 // Vendored CRC-32C (Castagnoli, polynomial 0x1EDC6F41, reflected 0x82F63B78)
 // — public-domain-style original implementation for xrd-ucache.
 // Hardware path where the target has one (SSE4.2 on x86_64, the CRC32 extension
-// on AArch64), software slice-by-8 fallback everywhere else.
+// on AArch64), three CRCs in flight at a time and joined, software slice-by-8
+// fallback everywhere else.
 //
 // Thread-safety: all functions are pure/reentrant after the first call
 // (one-time table/CPU-feature initialization is guarded).

@@ -641,7 +641,9 @@ struct Reads {
 };
 } // namespace
 
-TEST(SlotStoreReads, NeighboursAreReadInOneGoEachAsItself) {
+// ---- records read straight to where they are wanted ------------------------
+
+TEST(SlotStoreReadsInto, NeighboursLandInTheirOwnBuffersInOneRead) {
   TempDir t;
   RealIO io;
   auto s = make(io, t.path());
@@ -650,44 +652,53 @@ TEST(SlotStoreReads, NeighboursAreReadInOneGoEachAsItself) {
   for (uint32_t i = 0; i < 5; ++i)
     recs.push_back(rec(10 + i, 3000 + 100 * i, static_cast<uint8_t>(i)));
   ASSERT_GT(commitAll(*s, recs, out), 0);
-  std::vector<std::vector<uint8_t>> got;
+  // Asked in another order than the store's, each into a buffer of its own with guard bytes around.
+  std::vector<SlotEntry> ask = {out[3], out[0], out[4], out[1], out[2]};
+  std::vector<std::vector<uint8_t>> bufs;
+  std::vector<uint8_t*> dest;
+  for (const auto& e : ask)
+    bufs.emplace_back(e.len + 16, 0xAB);
+  for (auto& b : bufs)
+    dest.push_back(b.data() + 8);
   std::vector<char> ok;
   Reads r;
-  // Asked in a different order from the store's: the answer follows the asking.
-  std::vector<SlotEntry> ask = {out[3], out[0], out[4], out[1], out[2]};
-  EXPECT_EQ(s->readRecords(ask, got, ok, 1 << 20, 0, r.fn()), 0u);
+  EXPECT_EQ(s->readRecordsInto(ask, dest, ok, 1 << 20, 0, r.fn()), 0u);
   EXPECT_EQ(r.n, 1);
   for (size_t i = 0; i < ask.size(); ++i) {
     ASSERT_TRUE(ok[i]) << i;
-    EXPECT_EQ(got[i], rec(ask[i].slot, ask[i].len, static_cast<uint8_t>(ask[i].slot - 10)).bytes);
+    const auto want = rec(ask[i].slot, ask[i].len, static_cast<uint8_t>(ask[i].slot - 10)).bytes;
+    EXPECT_TRUE(std::equal(want.begin(), want.end(), dest[i])) << i;
+    for (int g = 0; g < 8; ++g) {
+      EXPECT_EQ(bufs[i][g], 0xAB) << i;                  // nothing before it
+      EXPECT_EQ(bufs[i][8 + ask[i].len + g], 0xAB) << i; // nor after
+    }
   }
 }
 
-TEST(SlotStoreReads, ADamagedRecordInARunFailsAloneAndTheOthersAreServed) {
+TEST(SlotStoreReadsInto, TheBytesBetweenBlocksAreReadAsideAndTheGapDecides) {
   TempDir t;
   RealIO io;
   auto s = make(io, t.path());
-  std::vector<SlotEntry> out;
-  ASSERT_GT(commitAll(*s, {rec(1, 2000, 1), rec(2, 2000, 2), rec(3, 2000, 3)}, out), 0);
-  int fd = ::open(SlotStore::path(t.path(), kHash).c_str(), O_RDWR);
-  uint8_t b;
-  ASSERT_EQ(::pread(fd, &b, 1, out[1].off + 10), 1);
-  b ^= 0x10;
-  ASSERT_EQ(::pwrite(fd, &b, 1, out[1].off + 10), 1);
-  ::close(fd);
-  std::vector<std::vector<uint8_t>> got;
+  std::vector<SlotEntry> a, b;
+  ASSERT_GT(commitAll(*s, {rec(1, 5000, 1)}, a), 0);
+  ASSERT_GT(commitAll(*s, {rec(2, 5000, 2)}, b), 0); // the next block: a header between
+  std::vector<SlotEntry> both = {a[0], b[0]};
+  std::vector<uint8_t> x(5000), y(5000);
+  std::vector<uint8_t*> dest = {x.data(), y.data()};
   std::vector<char> ok;
-  Reads r;
-  s->readRecords(out, got, ok, 1 << 20, 0, r.fn());
-  EXPECT_EQ(r.n, 1);
-  EXPECT_TRUE(ok[0]);
-  EXPECT_FALSE(ok[1]);
-  EXPECT_TRUE(got[1].empty()); // nothing of a record that failed its check
-  EXPECT_TRUE(ok[2]);
-  EXPECT_EQ(got[2], rec(3, 2000, 3).bytes);
+  Reads r0, r64;
+  s->readRecordsInto(both, dest, ok, 1 << 20, 0, r0.fn());
+  EXPECT_EQ(r0.n, 2);
+  std::fill(x.begin(), x.end(), 0);
+  std::fill(y.begin(), y.end(), 0);
+  s->readRecordsInto(both, dest, ok, 1 << 20, 64 << 10, r64.fn());
+  EXPECT_EQ(r64.n, 1);
+  ASSERT_TRUE(ok[0] && ok[1]);
+  EXPECT_EQ(x, rec(1, 5000, 1).bytes);
+  EXPECT_EQ(y, rec(2, 5000, 2).bytes);
 }
 
-TEST(SlotStoreReads, AFailedRunIsReadAgainOneRecordAtATime) {
+TEST(SlotStoreReadsInto, ADamagedRecordFailsAloneAndAFailedRunFailsAll) {
   TempDir t;
   RealIO real;
   FaultIO io(real);
@@ -696,25 +707,50 @@ TEST(SlotStoreReads, AFailedRunIsReadAgainOneRecordAtATime) {
   auto s = SlotStore::openOrCreate(io, t.path(), kHash, hdr(), blob(), created, err);
   ASSERT_TRUE(s);
   std::vector<SlotEntry> out;
-  ASSERT_GT(commitAll(*s, {rec(1, 1000, 1), rec(2, 1000, 2), rec(3, 1000, 3)}, out), 0);
-  io.failNth(IoOp::kPread, 1, EIO); // the run's read
-  std::vector<std::vector<uint8_t>> got;
+  ASSERT_GT(commitAll(*s, {rec(1, 2000, 1), rec(2, 2000, 2), rec(3, 2000, 3)}, out), 0);
+  int fd = ::open(SlotStore::path(t.path(), kHash).c_str(), O_RDWR);
+  uint8_t b;
+  ASSERT_EQ(::pread(fd, &b, 1, out[1].off + 10), 1);
+  b ^= 0x10;
+  ASSERT_EQ(::pwrite(fd, &b, 1, out[1].off + 10), 1);
+  ::close(fd);
+  std::vector<std::vector<uint8_t>> bufs(3, std::vector<uint8_t>(2000));
+  std::vector<uint8_t*> dest = {bufs[0].data(), bufs[1].data(), bufs[2].data()};
   std::vector<char> ok;
   Reads r;
-  EXPECT_EQ(s->readRecords(out, got, ok, 1 << 20, 0, r.fn()), 1u); // one run fell back
-  EXPECT_EQ(r.n, 4); // the failed run, then one read per record
-  for (int i = 0; i < 3; ++i)
-    EXPECT_TRUE(ok[i]) << i;
-  // A record that fails on its own read stays failed; the others do not.
-  io.failNth(IoOp::kPread, 1, EIO); // the run
-  io.failNth(IoOp::kPread, 3, EIO); // the second record alone
-  s->readRecords(out, got, ok, 1 << 20, 0, r.fn());
+  EXPECT_EQ(s->readRecordsInto(out, dest, ok, 1 << 20, 0, r.fn()), 0u);
   EXPECT_TRUE(ok[0]);
   EXPECT_FALSE(ok[1]);
   EXPECT_TRUE(ok[2]);
+  EXPECT_EQ(bufs[2], rec(3, 2000, 3).bytes);
+  // A run whose read fails: none of it is the record, and the caller is told.
+  io.failNth(IoOp::kPread, 1, EIO);
+  EXPECT_EQ(s->readRecordsInto(out, dest, ok, 1 << 20, 0, r.fn()), 1u);
+  EXPECT_FALSE(ok[0] || ok[1] || ok[2]);
 }
 
-TEST(SlotStoreReads, TheCapSplitsARunAndALongRecordIsReadAlone) {
+TEST(SlotStoreReadsInto, AKeptEntryOrOneWithNowhereToGoIsNeverRead) {
+  TempDir t;
+  RealIO io;
+  auto s = make(io, t.path());
+  SlotRecord kept;
+  kept.slot = 4;
+  kept.kind = SlotEntry::kKept;
+  std::vector<SlotEntry> out;
+  ASSERT_GT(commitAll(*s, {rec(3, 1000, 3), kept, rec(5, 1000, 5)}, out), 0);
+  std::vector<uint8_t> a(1000);
+  std::vector<uint8_t*> dest = {a.data(), a.data(), nullptr};
+  std::vector<char> ok;
+  Reads r;
+  s->readRecordsInto(out, dest, ok, 1 << 20, 64 << 10, r.fn());
+  EXPECT_EQ(r.n, 1);
+  EXPECT_TRUE(ok[0]);
+  EXPECT_FALSE(ok[1]);
+  EXPECT_FALSE(ok[2]);
+  EXPECT_EQ(a, rec(3, 1000, 3).bytes);
+}
+
+TEST(SlotStoreReadsInto, TheCapSplitsARunAndALongRecordIsReadAlone) {
   TempDir t;
   RealIO io;
   auto s = make(io, t.path(), nullptr, hdr(), blob());
@@ -723,51 +759,21 @@ TEST(SlotStoreReads, TheCapSplitsARunAndALongRecordIsReadAlone) {
                            rec(4, 2 << 20, 4)},
                       out),
             0);
-  std::vector<std::vector<uint8_t>> got;
+  std::vector<std::vector<uint8_t>> bufs;
+  std::vector<uint8_t*> dest;
+  for (const auto& e : out)
+    bufs.emplace_back(e.len);
+  for (auto& b : bufs)
+    dest.push_back(b.data());
   std::vector<char> ok;
   Reads r;
-  s->readRecords(out, got, ok, 1 << 20, 0, r.fn());
+  s->readRecordsInto(out, dest, ok, 1 << 20, 0, r.fn());
   ASSERT_EQ(r.n, 3);
   EXPECT_EQ(r.sizes[0], 800u << 10); // the first two
   EXPECT_EQ(r.sizes[1], 400u << 10); // the third: a fourth would pass the cap
   EXPECT_EQ(r.sizes[2], 2u << 20);   // longer than the cap: alone
-  for (int i = 0; i < 4; ++i)
+  for (int i = 0; i < 4; ++i) {
     EXPECT_TRUE(ok[i]) << i;
-}
-
-TEST(SlotStoreReads, AGapDecidesWhetherTwoBlocksAreReadTogether) {
-  TempDir t;
-  RealIO io;
-  auto s = make(io, t.path());
-  std::vector<SlotEntry> a, b;
-  ASSERT_GT(commitAll(*s, {rec(1, 5000, 1)}, a), 0);
-  ASSERT_GT(commitAll(*s, {rec(2, 5000, 2)}, b), 0); // the next block: a header between
-  std::vector<SlotEntry> both = {a[0], b[0]};
-  std::vector<std::vector<uint8_t>> got;
-  std::vector<char> ok;
-  Reads r0, r64;
-  s->readRecords(both, got, ok, 1 << 20, 0, r0.fn());
-  EXPECT_EQ(r0.n, 2);
-  s->readRecords(both, got, ok, 1 << 20, 64 << 10, r64.fn());
-  EXPECT_EQ(r64.n, 1);
-  EXPECT_TRUE(ok[0] && ok[1]);
-  EXPECT_EQ(got[1], rec(2, 5000, 2).bytes);
-}
-
-TEST(SlotStoreReads, AKeptEntryIsNeverRead) {
-  TempDir t;
-  RealIO io;
-  auto s = make(io, t.path());
-  SlotRecord kept;
-  kept.slot = 4;
-  kept.kind = SlotEntry::kKept;
-  std::vector<SlotEntry> out;
-  ASSERT_GT(commitAll(*s, {rec(3, 1000, 3), kept}, out), 0);
-  std::vector<std::vector<uint8_t>> got;
-  std::vector<char> ok;
-  Reads r;
-  s->readRecords(out, got, ok, 1 << 20, 64 << 10, r.fn());
-  EXPECT_EQ(r.n, 1);
-  EXPECT_TRUE(ok[0]);
-  EXPECT_FALSE(ok[1]);
+    EXPECT_EQ(bufs[i], rec(out[i].slot, out[i].len, static_cast<uint8_t>(out[i].slot)).bytes) << i;
+  }
 }

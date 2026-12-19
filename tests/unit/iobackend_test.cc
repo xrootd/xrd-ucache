@@ -3,6 +3,7 @@
 #include "TestUtil.h"
 #include "testing/FaultIO.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -96,5 +97,69 @@ TEST(FaultIO, DieAtBlocksMutationsAllowsReads) {
   EXPECT_EQ(io.pread(fd, r, 3, 0), 3); // reads survive
   io.reset();
   EXPECT_EQ(io.pwrite(fd, b, 3, 3), 3);
+  io.close(fd);
+}
+
+namespace {
+// At most 1000 bytes per preadv, cut wherever that falls (inside a buffer too).
+class ShortReadsIO : public RealIO {
+public:
+  int64_t preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t offset) override {
+    std::vector<struct iovec> v;
+    uint64_t left = 1000;
+    for (int i = 0; i < iovcnt && left; ++i) {
+      const uint64_t n = std::min<uint64_t>(iov[i].iov_len, left);
+      v.push_back({iov[i].iov_base, static_cast<size_t>(n)});
+      left -= n;
+    }
+    ++calls;
+    return RealIO::preadv(fd, v.data(), static_cast<int>(v.size()), offset);
+  }
+  int calls = 0;
+};
+} // namespace
+
+TEST(RealIO, PreadvFullFillsEveryBufferInOrderThroughShortReads) {
+  TempDir td;
+  ShortReadsIO io;
+  const std::string f = td.path() + "/v.bin";
+  int fd = io.open(f, O_RDWR | O_CREAT, 0600);
+  ASSERT_GE(fd, 0);
+  auto data = test::randomBytes(10000, 11);
+  ASSERT_EQ(io.pwriteFull(fd, data.data(), data.size(), 0), 10000);
+  std::vector<uint8_t> a(3000), b(2500), c(4400);
+  struct iovec iov[] = {
+      {a.data(), a.size()}, {nullptr, 0}, {b.data(), b.size()}, {c.data(), c.size()}};
+  EXPECT_EQ(io.preadvFull(fd, iov, 4, 50), 9900);
+  EXPECT_GE(io.calls, 10);
+  EXPECT_TRUE(std::equal(a.begin(), a.end(), data.begin() + 50));
+  EXPECT_TRUE(std::equal(b.begin(), b.end(), data.begin() + 3050));
+  EXPECT_TRUE(std::equal(c.begin(), c.end(), data.begin() + 5550));
+  // Past the end: what the file has.
+  std::vector<uint8_t> d(400), e(400);
+  struct iovec tail[] = {{d.data(), d.size()}, {e.data(), e.size()}};
+  EXPECT_EQ(io.preadvFull(fd, tail, 2, 9500), 500);
+  EXPECT_TRUE(std::equal(d.begin(), d.end(), data.begin() + 9500));
+  io.close(fd);
+}
+
+TEST(FaultIO, PreadvGoesThroughPreadSoFaultsReachIt) {
+  TempDir td;
+  RealIO real;
+  FaultIO io(real);
+  const std::string f = td.path() + "/v.bin";
+  int fd = io.open(f, O_RDWR | O_CREAT, 0600);
+  ASSERT_GE(fd, 0);
+  auto data = test::randomBytes(4000, 12);
+  ASSERT_EQ(io.pwriteFull(fd, data.data(), data.size(), 0), 4000);
+  std::vector<uint8_t> a(1000), b(1000);
+  struct iovec iov[] = {{a.data(), a.size()}, {b.data(), b.size()}};
+  const int before = io.calls(IoOp::kPread);
+  EXPECT_EQ(io.preadvFull(fd, iov, 2, 0), 2000);
+  EXPECT_EQ(io.calls(IoOp::kPread) - before, 2); // one pread per buffer
+  EXPECT_TRUE(std::equal(b.begin(), b.end(), data.begin() + 1000));
+  io.failNth(IoOp::kPread, 1, EIO);
+  struct iovec again[] = {{a.data(), a.size()}, {b.data(), b.size()}};
+  EXPECT_EQ(io.preadvFull(fd, again, 2, 0), -EIO);
   io.close(fd);
 }
