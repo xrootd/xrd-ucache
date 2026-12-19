@@ -115,9 +115,10 @@
 #                          was confirmed by the header at the open): the read is made again at
 #                          another copy and is exact, for a Read the cache serves and for a PgRead it
 #                          passes straight to the origin, across the cut or wholly past it (the copy
-#                          answers the latter with no bytes, which the client itself fails with an
-#                          invalid response; inside the file's size uCache holds that against the copy
-#                          too). When every copy is cut the read fails with the
+#                          answers the latter with no bytes, which an XRootD 5 client itself fails with
+#                          an invalid response and an XRootD 6 client delivers empty; inside the file's
+#                          size uCache holds either against the copy too). When every copy is cut the
+#                          read fails with the
 #                          data error, whose text says no copy could serve the read and names each
 #                          copy tried with its size; a second read made right after it, within a
 #                          second, is not moved again: it gets that move's error at once, which says
@@ -1129,16 +1130,18 @@ echo "$RES" | grep -q '^read-failover cutpg: clean$'; verdict "cutpg: a PgRead a
 recs "$RFC" open | grep '"route":"read"' | grep '"outcome":"ok"' | tail -1 | grep -q "\"size\":$FIXW_SIZE,"
 verdict "cutpg: a move of route read ended at a copy of $FIXW_SIZE bytes" $?
 dropped; r=$?; verdict "cutpg: the entry, which holds bytes of the cut copy, is dropped (bad_entries_dropped $(counter "$RFC" bad_entries_dropped), no sidecar left)" $r
-# the same with a PgRead wholly past the cut (from 40000): the copy answers it with no bytes, which the client
-# fails itself with an invalid response (303) and leaves its File unusable; inside the file's confirmed size that
-# is a data failure of the copy, and the read moves
+# the same with a PgRead wholly past the cut (from 40000): the copy answers it with no bytes. An XRootD 5 client
+# fails that itself with an invalid response (303) and leaves its File unusable; an XRootD 6 client delivers the
+# empty answer. Either way, inside the file's confirmed size it is a data failure of the copy, and the read moves
 ct cutpgpast cut /store/ci/ct-cutpgpast.root
 echo "$RES" | grep -q '^read-failover cutpgpast: clean$'; verdict "cutpgpast: a PgRead wholly past the cut is the file's own bytes, from another server, once (${SV[*]})" $?
 [ "$F14" = 1 ] && [ "$F14OPS" = "relay " ]; verdict "cutpgpast: the empty answer is one failed read of class data, code 14, op relay ($F14, $F14OPS)" $?
-# the fault: the client itself failed the page read for the copy's empty answer (when a client takes such an
-# answer, it is a short one, held against the copy as cutpg's is)
-grep -q 'kXR_pgread (handle: [^,]*, offset: 40000, size: 65536): user supplied buffer is too small' "$W/ct_store_ci_ct-cutpgpast.root.log"
-verdict "cutpgpast: the client failed the page read at 40000 itself, for an empty answer (its log): the fault was in place" $?
+# the fault: the copy answered the page read with no bytes, as the client's log shows it: an XRootD 5 client
+# failed the read itself ("user supplied buffer is too small"), an XRootD 6 client handed the empty answer on and
+# uCache refused it ("answered 0 of the 65536 bytes asked at 40000")
+grep -q -e 'kXR_pgread (handle: [^,]*, offset: 40000, size: 65536): user supplied buffer is too small' \
+        -e 'answered 0 of the 65536 bytes asked at 40000, inside the file' "$W/ct_store_ci_ct-cutpgpast.root.log"
+verdict "cutpgpast: the copy answered the page read at 40000 with no bytes (the client's log: the client failed it, or uCache refused it): the fault was in place" $?
 recs "$RFC" open | grep '"route":"read"' | grep '"outcome":"ok"' | tail -1 | grep -q "\"size\":$FIXW_SIZE,"
 verdict "cutpgpast: a move of route read ended at a copy of $FIXW_SIZE bytes" $?
 dropped; r=$?; verdict "cutpgpast: the entry, which holds bytes of the cut copy, is dropped for the empty answer (bad_entries_dropped $(counter "$RFC" bad_entries_dropped), no sidecar left)" $r
