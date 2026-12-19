@@ -23,7 +23,10 @@
 //         pages the job asked for;
 //   swept (with the ucache command given): the replica-first cold run, then `ucache recompress`:
 //         a sweep, which lets go of the originals of what it converts and of nothing the job asked
-//         for.
+//         for;
+//   direct: the replica-first cold run; after the warm run, a second one with replica_direct_io =
+//         on for the job: its replica region is the same bytes, and it read the slot store with
+//         direct I/O (unless the file system refuses it).
 // In each, every read of the cold run succeeds and the original bytes are the file's; the probe
 // checks the cache holds the file's slot store and moves the file away (the origin is gone); the
 // warm run makes the same reads (the replica region to the end its handle is shown): every read
@@ -183,8 +186,10 @@ const std::vector<Range> kVector = {
 // One job: the replica region in order, then the original bytes; every read must succeed, and the
 // original bytes be the file's (`want`).
 // The replica region, from the file's original end to the end the handle is shown, in order.
+// The replica region, from the file's original end to the end the handle is shown, in order;
+// a hash of its bytes is written beside the cache (<run>.hash), for runs to be compared.
 void readReplicaRegion(XrdCl::File& f, uint64_t from, uint64_t shown, const std::string& run) {
-  uint64_t bad = UINT64_MAX, served = 0;
+  uint64_t bad = UINT64_MAX, served = 0, h = 1469598103934665603ull;
   std::vector<char> buf(128 * 1024);
   for (uint64_t off = from; off < shown;) {
     const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(buf.size(), shown - off));
@@ -194,12 +199,24 @@ void readReplicaRegion(XrdCl::File& f, uint64_t from, uint64_t shown, const std:
       bad = off;
       break;
     }
+    for (uint32_t i = 0; i < n; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, buf.data() + i, std::min<uint32_t>(8, n - i));
+      h = (h ^ w) * 1099511628211ull;
+    }
     served += got;
     off += n;
   }
   check(bad == UINT64_MAX,
         run + ": the replica region reads whole (" + std::to_string(served) + " bytes" +
             (bad == UINT64_MAX ? ")" : ", a read at " + std::to_string(bad) + " failed)"));
+  if (const char* cache = ::getenv("UCACHE_DIR")) {
+    std::string name = run;
+    for (char& c : name)
+      if (c == ' ' || c == ',')
+        c = '_';
+    writeFile(std::string(cache) + "/../" + name + ".hash", std::to_string(h));
+  }
 }
 
 // The original bytes: the file's first 128 KiB (its header and keys list as the handle's map
@@ -317,6 +334,58 @@ bool phase(const std::string& self, const std::string& run, const std::string& u
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+// A counter's total over the cache's processes, from the last record of each one's stats file.
+uint64_t statSum(const std::string& cache, const char* key) {
+  uint64_t total = 0;
+  DIR* d = ::opendir((cache + "/stats").c_str());
+  if (!d)
+    return 0;
+  const std::string want = std::string("\"") + key + "\":";
+  while (const dirent* e = ::readdir(d)) {
+    const std::string n = e->d_name;
+    if (n.size() < 6 || n.compare(n.size() - 6, 6, ".jsonl") != 0 ||
+        n.find(".files.") != std::string::npos || n.find(".trace.") != std::string::npos)
+      continue;
+    std::string all;
+    if (!readWhole(cache + "/stats/" + n, all))
+      continue;
+    while (!all.empty() && all.back() == '\n')
+      all.pop_back();
+    const std::string last =
+        all.substr(all.rfind('\n') == std::string::npos ? 0 : all.rfind('\n') + 1);
+    const size_t at = last.find(want);
+    if (at != std::string::npos)
+      total += std::strtoull(last.c_str() + at + want.size(), nullptr, 10);
+  }
+  ::closedir(d);
+  return total;
+}
+
+// Does the cache's file system take direct reads (O_DIRECT, aligned)? macOS's F_NOCACHE always
+// does.
+bool directReadable(const std::string& cache) {
+#if defined(O_DIRECT)
+  const std::string probe = cache + "/../direct-probe";
+  if (!writeFile(probe, std::string(8192, 'x')))
+    return false;
+  const int fd = ::open(probe.c_str(), O_RDONLY | O_DIRECT);
+  bool ok = false;
+  if (fd >= 0) {
+    void* p = nullptr;
+    if (::posix_memalign(&p, 4096, 4096) == 0) {
+      ok = ::pread(fd, p, 4096, 0) == 4096;
+      std::free(p);
+    }
+    ::close(fd);
+  }
+  ::unlink(probe.c_str());
+  return ok;
+#else
+  (void)cache;
+  return true;
+#endif
+}
+
 // `ucache recompress`, with the environment set up (no terminal: it asks nothing).
 bool sweep(const std::string& cli, const std::string& name) {
   std::fflush(stdout);
@@ -386,11 +455,12 @@ int main(int argc, char** argv) {
     ::unsetenv(n.c_str());
 
   bool ok = true;
-  for (const int sc : {0, 1, 2}) {
-    const bool originalsFirst = sc == 1, swept = sc == 2;
+  for (const int sc : {0, 1, 2, 3}) {
+    const bool originalsFirst = sc == 1, swept = sc == 2, direct = sc == 3;
     if (swept && cli.empty())
       continue;
-    const std::string name = swept            ? "swept"
+    const std::string name = direct           ? "direct"
+                             : swept          ? "swept"
                              : originalsFirst ? "originals-first"
                                               : "replica-first",
                       dir = top + "/" + name, conf = dir + "/conf", cache = dir + "/cache",
@@ -417,6 +487,24 @@ int main(int argc, char** argv) {
     const bool gone = ::rename(path.c_str(), (path + ".gone").c_str()) == 0;
     check(gone, name + ": the file is moved away");
     sok = phase(self, "warm, " + name, url, fixture, originalsFirst) && store && gone && sok;
+    if (direct) {
+      // replica_direct_io = on, for this job alone: the same bytes, read past the page cache.
+      ::setenv("UCACHE_REPLICA_DIRECT_IO", "on", 1);
+      sok = phase(self, "warm with direct reads, " + name, url, fixture, false) && sok;
+      ::unsetenv("UCACHE_REPLICA_DIRECT_IO");
+      std::string a, b;
+      const bool same = readWhole(dir + "/warm__direct.hash", a) &&
+                        readWhole(dir + "/warm_with_direct_reads__direct.hash", b) && !a.empty() &&
+                        a == b;
+      check(same, name + ": the replica region read with direct reads is the same bytes (" + a +
+                      ", " + b + ")");
+      const uint64_t n = statSum(cache, "replica_direct_reads");
+      const bool can = directReadable(cache);
+      check(!can || n > 0, name + ": the job read the slot store with direct I/O (" +
+                               std::to_string(n) + " reads" +
+                               (can ? ")" : "; this file system refuses it, read as before)"));
+      sok = sok && same && (!can || n > 0);
+    }
     ok = sok && ok;
   }
   if (ok) {

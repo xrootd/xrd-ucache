@@ -630,11 +630,12 @@ TEST(SlotStore, AnEntryWhoseKindAndSlotDisagreeIsNotRead) {
 
 namespace {
 struct Reads {
-  int n = 0;
+  int n = 0, direct = 0;
   std::vector<uint64_t> sizes;
-  std::function<void(uint64_t, uint64_t)> fn() {
-    return [this](uint64_t, uint64_t b) {
+  std::function<void(uint64_t, uint64_t, bool)> fn() {
+    return [this](uint64_t, uint64_t b, bool d) {
       ++n;
+      direct += d ? 1 : 0;
       sizes.push_back(b);
     };
   }
@@ -775,5 +776,91 @@ TEST(SlotStoreReadsInto, TheCapSplitsARunAndALongRecordIsReadAlone) {
   for (int i = 0; i < 4; ++i) {
     EXPECT_TRUE(ok[i]) << i;
     EXPECT_EQ(bufs[i], rec(out[i].slot, out[i].len, static_cast<uint8_t>(out[i].slot)).bytes) << i;
+  }
+}
+
+// ---- direct reads (replica_direct_io) ---------------------------------------
+
+namespace {
+// Records of sizes that put their starts and ends anywhere in a block, the last one up to the
+// file's end (whose aligned read runs past it).
+std::vector<SlotRecord> oddRecords() {
+  std::vector<SlotRecord> recs;
+  const size_t sizes[] = {1, 4095, 4097, 100, 70000, 8192, 3, 12345};
+  for (uint32_t i = 0; i < 8; ++i)
+    recs.push_back(rec(20 + i, sizes[i], static_cast<uint8_t>(40 + i)));
+  return recs;
+}
+} // namespace
+
+TEST(SlotStoreReadsInto, DirectReadsGiveTheSameRecordsCopiedAndChecked) {
+  TempDir t;
+  RealIO io;
+  auto s = make(io, t.path());
+  std::vector<SlotEntry> out;
+  auto recs = oddRecords();
+  ASSERT_GT(commitAll(*s, recs, out), 0);
+  s->useDirectReads(true);
+  std::vector<std::vector<uint8_t>> bufs;
+  std::vector<uint8_t*> dest;
+  for (const auto& e : out)
+    bufs.emplace_back(e.len + 2, 0xCD); // a guard byte on each side
+  for (auto& b : bufs)
+    dest.push_back(b.data() + 1);
+  std::vector<char> ok;
+  Reads r;
+  EXPECT_EQ(s->readRecordsInto(out, dest, ok, 1 << 20, 64 << 10, r.fn()), 0u);
+  for (size_t i = 0; i < out.size(); ++i) {
+    ASSERT_TRUE(ok[i]) << i;
+    EXPECT_TRUE(std::equal(recs[i].bytes.begin(), recs[i].bytes.end(), dest[i])) << i;
+    EXPECT_EQ(bufs[i].front(), 0xCD) << i;
+    EXPECT_EQ(bufs[i].back(), 0xCD) << i;
+  }
+  if (s->directRefused())
+    GTEST_SKIP()
+        << "this file system takes no direct reads: read as before, which is checked above";
+  EXPECT_EQ(r.direct, r.n);
+  EXPECT_GT(r.n, 0);
+  // A record that fails its check fails alone, read directly too.
+  int fd = ::open(SlotStore::path(t.path(), kHash).c_str(), O_RDWR);
+  uint8_t b;
+  ASSERT_EQ(::pread(fd, &b, 1, out[4].off + 1000), 1);
+  b ^= 0x01;
+  ASSERT_EQ(::pwrite(fd, &b, 1, out[4].off + 1000), 1);
+  ::close(fd);
+  s->readRecordsInto(out, dest, ok, 1 << 20, 64 << 10, r.fn());
+  for (size_t i = 0; i < out.size(); ++i)
+    EXPECT_EQ(ok[i] != 0, i != 4) << i;
+}
+
+TEST(SlotStoreReadsInto, WhereDirectReadsAreRefusedTheStoreIsReadAsBefore) {
+  for (const IoOp refused : {IoOp::kOpen, IoOp::kPread}) {
+    TempDir t;
+    RealIO real;
+    FaultIO io(real);
+    bool created = false;
+    std::string err;
+    auto s = SlotStore::openOrCreate(io, t.path(), kHash, hdr(), blob(), created, err);
+    ASSERT_TRUE(s);
+    std::vector<SlotEntry> out;
+    auto recs = oddRecords();
+    ASSERT_GT(commitAll(*s, recs, out), 0);
+    s->useDirectReads(true);
+    io.failNth(refused, 1, EINVAL); // the direct open, or the first direct read
+    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<uint8_t*> dest;
+    for (const auto& e : out)
+      bufs.emplace_back(e.len);
+    for (auto& b : bufs)
+      dest.push_back(b.data());
+    std::vector<char> ok;
+    Reads r;
+    EXPECT_EQ(s->readRecordsInto(out, dest, ok, 1 << 20, 64 << 10, r.fn()), 0u);
+    EXPECT_TRUE(s->directRefused());
+    EXPECT_EQ(r.direct, 0);
+    for (size_t i = 0; i < out.size(); ++i) {
+      ASSERT_TRUE(ok[i]) << i;
+      EXPECT_EQ(bufs[i], recs[i].bytes) << i;
+    }
   }
 }

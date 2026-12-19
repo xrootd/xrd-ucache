@@ -770,3 +770,25 @@ TEST(Config, LocalFilesAreCheckedOnSizeAndTime) {
   c.validate = ValidateMode::kNone;
   EXPECT_EQ(c.validateFor(local), ValidateMode::kNone);
 }
+
+// replica_direct_io: off by default; the conf turns it on, a job's environment overrides the conf.
+TEST(Config, ReplicaDirectIo) {
+  EnvGuard g;
+  {
+    Config c = Config::fromEnv();
+    EXPECT_FALSE(c.replicaDirectIo);
+    EXPECT_EQ(c.valueOf("replica_direct_io"), "off");
+  }
+  std::map<std::string, std::string> conf = {{"replica_direct_io", "on"}};
+  {
+    Config c = Config::fromEnv(&conf);
+    EXPECT_TRUE(c.replicaDirectIo);
+    EXPECT_EQ(c.valueOf("replica_direct_io"), "on");
+    EXPECT_EQ(c.sources.at("replica_direct_io"), "conf");
+  }
+  ::setenv("UCACHE_REPLICA_DIRECT_IO", "off", 1);
+  {
+    Config c = Config::fromEnv(&conf);
+    EXPECT_FALSE(c.replicaDirectIo) << "the per-job override wins";
+  }
+}

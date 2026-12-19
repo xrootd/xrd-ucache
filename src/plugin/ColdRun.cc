@@ -205,6 +205,7 @@ class ColdFill : public tp::StoreMaps, public std::enable_shared_from_this<ColdF
   // slotFactor100, the slot table): StoreLayout.h; key, cacheDir, store,
   // entry, storeGone, mu, handles and the maps: StoreMaps.h.
   bool keepOriginals = false;
+  std::atomic<bool> directRefusalNoted{false}; // replica_direct_io refused: said once per file
   bool completeChunks = false; // complete_chunks (Config.h)
   // complete_chunks: each branch's basket entry starts (basketEntry: basket i covers entries
   // [i], [i+1]) and the tree's cluster starts (the tree's entries last), from the tree record the
@@ -899,6 +900,7 @@ std::shared_ptr<ColdFill> build(const std::shared_ptr<HandleState>& st,
     cf->codecs = splitCodecs(store->header().codecs);
   }
   store->releaseBlob(); // read again from the file if the run needs more of it
+  store->useDirectReads(cfg.replicaDirectIo);
   cf->store = store;
   cf->state.reset(new std::atomic<uint8_t>[cf->nSlots()]());
   if (cfg.mixedMaps) {
@@ -1343,14 +1345,22 @@ void ColdRequest::readStored(std::unordered_map<uint32_t, ColdFill::Where>& mine
   Stats* stats = st->store ? &st->store->stats() : nullptr;
   std::vector<char> ok;
   const uint64_t failedRuns = cf->store->readRecordsInto(
-      es, dest, ok, kStoredRunBytes, kStoredRunGap, [stats](uint64_t us, uint64_t bytes) {
+      es, dest, ok, kStoredRunBytes, kStoredRunGap,
+      [stats](uint64_t us, uint64_t bytes, bool direct) {
         if (!stats)
           return;
         stats->replicaReads.fetch_add(1, std::memory_order_relaxed);
         stats->replicaReadBytes.fetch_add(bytes, std::memory_order_relaxed);
         stats->replicaReadSize.add(bytes);
         stats->slotReadUs.add(us);
+        if (direct)
+          stats->replicaDirectReads.fetch_add(1, std::memory_order_relaxed);
       });
+  if (cf->store->directRefused() && !cf->directRefusalNoted.exchange(true))
+    UCACHE_WARN("%s: replica_direct_io is on, but its slot store cannot be read with direct I/O "
+                "(its file system refuses it, or the store was replaced): it is read through the "
+                "page cache",
+                cf->key.key.c_str());
   if (stats && failedRuns)
     stats->slotReadFallbacks.fetch_add(failedRuns, std::memory_order_relaxed);
   for (size_t m = 0; m < want.size(); ++m) {

@@ -34,6 +34,7 @@
 
 #include "IOBackend.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -185,22 +186,35 @@ class SlotStore {
   // `dest[i]` receives the es[i].len bytes of record es[i]. Sorted by offset, records that start
   // within `maxGap` bytes of the previous one's end, at most `maxRun` bytes from the first's start,
   // are taken by one preadv (the bytes between them into a scratch buffer); each record is then
-  // checked against its own CRC where it landed, while its bytes are fresh. `ok[i]` answers es[i]:
-  // what `dest[i]` holds is the record only where it is 1 (elsewhere the caller reads it again on
-  // its own, a record at a time). A kept entry is never read. `onRead(us,
-  // bytes)` is called once per read made. Returns the number of runs whose read failed or came
-  // back short.
-  uint64_t readRecordsInto(const std::vector<SlotEntry>& es, const std::vector<uint8_t*>& dest,
-                           std::vector<char>& ok, uint64_t maxRun, uint64_t maxGap,
-                           const std::function<void(uint64_t us, uint64_t bytes)>& onRead = {});
+  // checked against its own CRC where it landed, while its bytes are fresh. With direct reads on
+  // (useDirectReads), a run is read instead into an aligned buffer of the thread's own, bypassing
+  // the page cache, and each record copied from there to `dest` and checked in the same pass.
+  // `ok[i]` answers es[i]: what `dest[i]` holds is the record only where it is 1 (elsewhere the
+  // caller reads it again on its own, a record at a time). A kept entry is never read.
+  // `onRead(us, bytes, direct)` is called once per read made. Returns the number of runs whose
+  // read failed or came back short.
+  uint64_t
+  readRecordsInto(const std::vector<SlotEntry>& es, const std::vector<uint8_t*>& dest,
+                  std::vector<char>& ok, uint64_t maxRun, uint64_t maxGap,
+                  const std::function<void(uint64_t us, uint64_t bytes, bool direct)>& onRead = {});
+
+  // replica_direct_io: readRecordsInto reads with direct I/O from now on, so the page cache holds
+  // none of what it reads of the store (worth it when the replicas do not fit in memory, when
+  // every pass would fill the page cache and have it reclaimed again). The descriptor is opened
+  // at the first such read, of this store's own file. Where the file system refuses direct I/O,
+  // reads go on as they were: directRefused() says so.
+  void useDirectReads(bool on) { direct_.store(on, std::memory_order_relaxed); }
+  bool directRefused() const { return directRefused_.load(std::memory_order_relaxed); }
 
   // The store's size on disk.
   uint64_t fileBytes();
 
   // The seeded CRC a record of `slot` in this store must carry.
   static uint32_t recordCrc(uint64_t storeId, uint32_t slot, const uint8_t* p, size_t n);
+  // The CRC of the seed alone, which recordCrc goes on from over the record's bytes.
+  static uint32_t recordCrcSeed(uint64_t storeId, uint32_t slot, size_t n);
 
- private:
+private:
   SlotStore(IOBackend& io, int fd, std::string path, SlotStoreHeader hdr, std::vector<uint8_t> blob);
   std::vector<SlotEntry> readBlocks(uint64_t end); // caller holds a lock on fd_
   // Under mu_ and the exclusive lock: false (rc set) when the path no longer
@@ -210,8 +224,18 @@ class SlotStore {
   int64_t writeBlock(const std::vector<const SlotRecord*>& write, const struct ::stat& st,
                      bool fsync, std::vector<SlotEntry>& committed);
 
+  // The descriptor for direct reads, opened at the first one (-1 before, or when refused).
+  int directFd();
+  // `want` bytes at `off` (both aligned to kDirectAlign) into `buf`: bytes read (fewer at the
+  // file's end) or -errno.
+  int64_t preadDirect(int fd, uint8_t* buf, uint64_t want, uint64_t off);
+
   IOBackend& io_;
   int fd_ = -1;
+  std::atomic<bool> direct_{false};
+  std::atomic<bool> directRefused_{false};
+  std::atomic<int> directFd_{-1};
+  std::mutex directMu_; // opens directFd_ once
   std::string path_;
   SlotStoreHeader hdr_;
   std::vector<uint8_t> blob_;

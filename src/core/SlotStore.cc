@@ -6,9 +6,10 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <fcntl.h>
+#include <memory>
 #include <random>
 #include <sys/file.h>
 #include <unistd.h>
@@ -121,12 +122,16 @@ bool decodeSlotHeader(const uint8_t* p, size_t n, SlotStoreHeader& h) {
   return true;
 }
 
-uint32_t SlotStore::recordCrc(uint64_t storeId, uint32_t slot, const uint8_t* p, size_t n) {
+uint32_t SlotStore::recordCrcSeed(uint64_t storeId, uint32_t slot, size_t n) {
   uint8_t seed[16];
   put<uint64_t>(seed, 0, storeId);
   put<uint32_t>(seed, 8, slot);
   put<uint32_t>(seed, 12, static_cast<uint32_t>(n));
-  return crc32c(crc32c(0, seed, sizeof seed), p, n);
+  return crc32c(0, seed, sizeof seed);
+}
+
+uint32_t SlotStore::recordCrc(uint64_t storeId, uint32_t slot, const uint8_t* p, size_t n) {
+  return crc32c(recordCrcSeed(storeId, slot, n), p, n);
 }
 
 std::string SlotStore::path(const std::string& objectDir, const std::string& hashHex) {
@@ -142,6 +147,49 @@ SlotStore::SlotStore(IOBackend& io, int fd, std::string path, SlotStoreHeader hd
 SlotStore::~SlotStore() {
   if (fd_ >= 0)
     io_.close(fd_);
+  if (const int d = directFd_.load(); d >= 0)
+    io_.close(d);
+}
+
+int SlotStore::directFd() {
+  int d = directFd_.load(std::memory_order_acquire);
+  if (d >= 0 || directRefused_.load(std::memory_order_relaxed))
+    return d;
+  std::lock_guard<std::mutex> g(directMu_);
+  d = directFd_.load(std::memory_order_relaxed);
+  if (d >= 0 || directRefused_.load(std::memory_order_relaxed))
+    return d;
+  d = io_.openDirect(path_);
+  // The same file as fd_: the path may name a store made since in this one's place.
+  struct ::stat a{}, b{};
+  if (d >= 0 && (io_.fstat(d, &a) != 0 || io_.fstat(fd_, &b) != 0 || a.st_dev != b.st_dev ||
+                 a.st_ino != b.st_ino)) {
+    io_.close(d);
+    d = -1;
+  }
+  if (d < 0) {
+    directRefused_.store(true, std::memory_order_relaxed);
+    return -1;
+  }
+  directFd_.store(d, std::memory_order_release);
+  return d;
+}
+
+int64_t SlotStore::preadDirect(int fd, uint8_t* buf, uint64_t want, uint64_t off) {
+  uint64_t done = 0;
+  while (done < want) {
+    const int64_t n = io_.pread(fd, buf + done, want - done, off + done);
+    if (n == -EINTR)
+      continue;
+    if (n < 0)
+      return done ? static_cast<int64_t>(done) : n;
+    if (n == 0)
+      break;
+    done += static_cast<uint64_t>(n);
+    if (done % kDirectAlign)
+      break; // short of an aligned end: the file's end
+  }
+  return static_cast<int64_t>(done);
 }
 
 namespace {
@@ -530,10 +578,44 @@ bool SlotStore::readRecord(const SlotEntry& e, std::vector<uint8_t>& out) {
   return recordCrc(hdr_.storeId, e.slot, out.data(), out.size()) == e.crc;
 }
 
+namespace {
+
+// The thread's aligned buffer for direct reads, at least `n` bytes. Kept for the thread's life
+// (never freed: a pool thread may outlive everything else at exit).
+uint8_t* directBuffer(uint64_t n) {
+  static thread_local uint8_t* buf = nullptr;
+  static thread_local uint64_t len = 0;
+  if (n > len) {
+    void* p = nullptr;
+    const uint64_t want = std::max<uint64_t>(n, kMaxCoalescedRead + 2 * kDirectAlign);
+    if (::posix_memalign(&p, kDirectAlign, want) != 0)
+      return nullptr;
+    std::free(buf);
+    buf = static_cast<uint8_t*>(p);
+    len = want;
+  }
+  return buf;
+}
+
+// Copy `n` bytes to `dst` and go on with the CRC `crc` over them, a piece at a time, so the check
+// reads what the copy has just written, from the processor's cache.
+uint32_t copyAndCrc(uint32_t crc, uint8_t* dst, const uint8_t* src, size_t n) {
+  constexpr size_t kPiece = 2 * 3 * 8192; // two of the CRC's blocks of three parts
+  for (size_t done = 0; done < n;) {
+    const size_t k = std::min(kPiece, n - done);
+    std::memcpy(dst + done, src + done, k);
+    crc = crc32c(crc, dst + done, k);
+    done += k;
+  }
+  return crc;
+}
+
+} // namespace
+
 uint64_t SlotStore::readRecordsInto(const std::vector<SlotEntry>& es,
                                     const std::vector<uint8_t*>& dest, std::vector<char>& ok,
                                     uint64_t maxRun, uint64_t maxGap,
-                                    const std::function<void(uint64_t, uint64_t)>& onRead) {
+                                    const std::function<void(uint64_t, uint64_t, bool)>& onRead) {
   const size_t n = es.size();
   ok.assign(n, 0);
   std::vector<size_t> ord;
@@ -571,14 +653,49 @@ uint64_t SlotStore::readRecordsInto(const std::vector<SlotEntry>& es,
       end = e.off + e.len;
     }
     const uint64_t len = end - start;
-    const auto t0 = std::chrono::steady_clock::now();
+    auto t0 = std::chrono::steady_clock::now();
+    auto since = [&t0] {
+      return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - t0)
+                                       .count());
+    };
+    if (direct_.load(std::memory_order_relaxed)) {
+      // The run's aligned span, into the thread's aligned buffer; each record copied out and
+      // checked in one pass. Refused by the file system (-EINVAL at the first read): read as
+      // before.
+      const uint64_t a = start / kDirectAlign * kDirectAlign;
+      const uint64_t b = (end + kDirectAlign - 1) / kDirectAlign * kDirectAlign;
+      const int dfd = directFd();
+      uint8_t* buf = dfd >= 0 ? directBuffer(b - a) : nullptr;
+      if (buf) {
+        const int64_t got = preadDirect(dfd, buf, b - a, a);
+        if (got == -EINVAL) {
+          // the file system takes no direct reads: this run and every later one read as before
+          directRefused_.store(true, std::memory_order_relaxed);
+        } else {
+          if (onRead)
+            onRead(since(), b - a, true);
+          if (got < static_cast<int64_t>(end - a)) {
+            ++failed;
+          } else {
+            for (size_t m = k; m < j; ++m) {
+              const size_t i = ord[m];
+              ok[i] = copyAndCrc(recordCrcSeed(hdr_.storeId, es[i].slot, es[i].len), dest[i],
+                                 buf + (es[i].off - a), es[i].len) == es[i].crc
+                          ? 1
+                          : 0;
+            }
+          }
+          k = j;
+          continue;
+        }
+        t0 = std::chrono::steady_clock::now();
+      }
+    }
     const bool got = io_.preadvFull(fd_, iov.data(), static_cast<int>(iov.size()), start) ==
                      static_cast<int64_t>(len);
     if (onRead)
-      onRead(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                       std::chrono::steady_clock::now() - t0)
-                                       .count()),
-             len);
+      onRead(since(), len, false);
     if (!got) {
       ++failed;
     } else {

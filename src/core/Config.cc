@@ -256,6 +256,8 @@ bool applyKey(Config& c, const std::string& k, const std::string& v, bool& expli
     c.logicalNamePrefixes = falsy(v) ? std::string("off") : v; // checked once, at the end
   else if (k == "mixed_maps")
     c.mixedMaps = !falsy(v); // default on; see Config.h
+  else if (k == "replica_direct_io")
+    c.replicaDirectIo = truthy(v);
   else if (k == "complete_chunks")
     c.completeChunks = !falsy(v); // default on; see Config.h
   else if (k == "recompress_codecs")
@@ -532,6 +534,7 @@ const std::vector<Config::KeyInfo>& Config::knownKeys() {
       {"failover", "UCACHE_FAILOVER"},
       {"logical_name_prefixes", nullptr},
       {"mixed_maps", "UCACHE_MIXED_MAPS"},
+      {"replica_direct_io", "UCACHE_REPLICA_DIRECT_IO"},
       {"complete_chunks", "UCACHE_COMPLETE_CHUNKS"},
       {"recompress_codecs", "UCACHE_RECOMPRESS_CODECS"},
       {"trace", "UCACHE_TRACE"},
@@ -556,8 +559,8 @@ const std::vector<Config::RetiredKey>& Config::retiredKeys() {
        "sized the background recompression worker, which no longer exists (a file's replica is "
        "created as a job first reads it, and `ucache recompress` builds what is already cached)"},
       {"recompress_reclaim", "UCACHE_RECOMPRESS_RECLAIM",
-       "chose what the byte cache freed once a file had a replica; now every original that was "
-       "converted is freed (unless `recompress_keep_originals = on`), and a basket or page kept "
+       "chose what the byte cache freed once a file had a replica; now the originals are freed as "
+       "they are converted (unless `recompress_keep_originals = on`), and a basket or page kept "
        "as stored always stays, since it is the only copy"},
       {nullptr, "UCACHE_RECOMPRESS_HELPER",
        "named the program the background recompression worker ran as, and that worker no longer "
@@ -725,6 +728,8 @@ std::string Config::valueOf(const std::string& key) const {
     return logicalNamePrefixes;
   if (key == "mixed_maps")
     return onoff(mixedMaps);
+  if (key == "replica_direct_io")
+    return onoff(replicaDirectIo);
   if (key == "complete_chunks")
     return onoff(completeChunks);
   if (key == "recompress_codecs")

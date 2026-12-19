@@ -79,7 +79,7 @@ the consumers together.
  "fill_not_kept_bytes": 0,
  "cold_origin_failures": 0,
  "slot_maps_made": 0, "slot_map_opens": 0, "slot_map_full": 0,
- "slot_crc_failures": 0, "slot_read_fallbacks": 0, "slot_pages_decoded": 0,
+ "slot_crc_failures": 0, "slot_read_fallbacks": 0, "replica_direct_reads": 0, "slot_pages_decoded": 0,
  "kept_reads": 0, "kept_read_bytes": 0,
  "pool_tasks": 0, "pool_busy_us": 0, "pool_queue_high_water": 0, "pool_thread_failures": 0,
  "reader_wait_byte_us": 0, "reader_wait_replica_us": 0, "reader_wait_slots_us": 0,
@@ -536,6 +536,11 @@ file, read "page" wherever these say "basket".
 - `slot_read_fallbacks` — reads of neighbouring stored records (joined into one
   read of at most 1 MiB) that failed or came back short, whose records were read
   again one at a time. Nonzero means a cache disk returning errors.
+- `replica_direct_reads` — slot-store reads made past the page cache
+  (`replica_direct_io = on`), also counted in `replica_reads`; their bytes in
+  `replica_read_bytes` are the aligned spans read, up to 4 KiB more at each end
+  of a read. 0 with the setting on means the cache's file system refuses direct
+  I/O (a warning names the file).
 - `slot_pages_decoded` — RNTuple pages decoded from their stored record to be
   served. A page converted for the request that asked for it is served from the
   conversion's own decoded copy and is not counted, so a first pass counts here

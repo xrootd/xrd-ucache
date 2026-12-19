@@ -59,6 +59,19 @@ int64_t IOBackend::preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t 
   return done;
 }
 
+int IOBackend::openDirect(const std::string& path) {
+#if defined(O_DIRECT)
+  return open(path, O_RDONLY | O_DIRECT, 0);
+#else
+  const int fd = open(path, O_RDONLY, 0);
+#if defined(F_NOCACHE)
+  if (fd >= 0)
+    ::fcntl(fd, F_NOCACHE, 1); // a hint: no error to act on
+#endif
+  return fd;
+#endif
+}
+
 int64_t IOBackend::preadvFull(int fd, struct iovec* iov, int iovcnt, uint64_t offset) {
   uint64_t done = 0;
   while (iovcnt > 0) {

@@ -46,6 +46,10 @@ inline const struct timespec& statAtime(const struct ::stat& st) {
 // still amortizing the call over hundreds of pages.
 constexpr uint64_t kMaxCoalescedRead = 1ull << 20; // 1 MiB
 
+// The alignment direct reads keep (openDirect): offset, length and buffer. 4 KiB covers devices of
+// 512-byte and 4 KiB logical blocks alike.
+constexpr uint64_t kDirectAlign = 4096;
+
 class IOBackend {
  public:
   virtual ~IOBackend() = default;
@@ -85,6 +89,11 @@ class IOBackend {
   // one pread per buffer (so a backend that overrides pread alone sees every read); RealIO makes
   // it one preadv.
   virtual int64_t preadv(int fd, const struct iovec* iov, int iovcnt, uint64_t offset);
+  // Open `path` for reads that bypass the page cache, or -errno: O_DIRECT on Linux (reads of
+  // offsets, lengths and buffers aligned to kDirectAlign; a file system that refuses it fails
+  // here or at the first read with -EINVAL), F_NOCACHE on macOS (a hint, no alignment needed).
+  // By default through open(), so a backend that overrides open alone sees it.
+  virtual int openDirect(const std::string& path);
 
   // Complete pwrite loop: retries short writes; negative -errno on failure.
   int64_t pwriteFull(int fd, const void* buf, uint64_t count, uint64_t offset);

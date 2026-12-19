@@ -247,6 +247,12 @@ struct Config {
   // on other machines with caches of their own (uproot.dask with remote
   // workers).
   bool mixedMaps = true;                         // UCACHE_MIXED_MAPS
+  // `replica_direct_io`: reads of the replicas' slot stores bypass the page cache (O_DIRECT on
+  // Linux, F_NOCACHE on macOS) into a buffer of uCache's own, from which each record is copied to
+  // the reader and checked in one pass. For replicas larger than memory, which fill the page cache
+  // on every pass and have it reclaimed again; off (the default) where they fit, so that a warm
+  // pass reads them from memory. A file system that refuses direct I/O is read as before.
+  bool replicaDirectIo = false; // UCACHE_REPLICA_DIRECT_IO
   // `complete_chunks`: when a read fetches baskets of a TTree branch, that branch's other baskets
   // in the same clusters (the chunks of entries ROOT's read cache reads together) are fetched too,
   // so that a later pass, whose read cache may read a cluster's baskets ahead in another layout (a

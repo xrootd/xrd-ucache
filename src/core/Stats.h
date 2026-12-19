@@ -210,6 +210,8 @@ struct Stats {
   std::atomic<uint64_t> slotMapRefused{0};    // reads refused: in a map's range no longer valid
   std::atomic<uint64_t> slotCrcFailures{0};   // stored slot records that failed their check
   std::atomic<uint64_t> slotReadFallbacks{0}; // merged record reads that failed, read again one by one
+  std::atomic<uint64_t> replicaDirectReads{
+      0}; // slot-store reads made with direct I/O (replica_direct_io)
   std::atomic<uint64_t> slotPagesDecoded{0};  // RNTuple pages decoded from their stored record to serve them
   std::atomic<uint64_t> keptReads{0};         // kept-as-stored baskets read from the byte cache
   std::atomic<uint64_t> keptReadBytes{0};     //   ... and their bytes
