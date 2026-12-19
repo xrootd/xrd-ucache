@@ -278,9 +278,10 @@ class ColdFill : public tp::StoreMaps, public std::enable_shared_from_this<ColdF
   // requests that need them, oldest dropped first past transientFileCap().
   std::deque<uint32_t> transient;
   uint64_t transientBytes = 0;
-  // Original ranges of relocated baskets, merged and sorted: bytes the reader
-  // never reads in this layout, so never worth keeping. Built before the first
-  // fetch from the origin (ensureRelocatedOrig), on a thread that may read.
+  // Original ranges of relocated baskets, merged and sorted: bytes no basket of
+  // this layout is read from, so a check of the original bytes a request fetched
+  // need not decode them (notRelocated). Built before such a fetch is issued
+  // (ensureRelocatedOrig), on a thread that may read.
   std::shared_ptr<const std::vector<std::pair<uint64_t, uint64_t>>> relocatedOrig;
   bool relocatedTried = false;
   void ensureRelocatedOrig();
@@ -441,9 +442,6 @@ class ColdFill : public tp::StoreMaps, public std::enable_shared_from_this<ColdF
     return false;
   }
 
-  // Original bytes worth keeping in the byte cache, of the page-aligned range
-  // [rs, re): every page not wholly inside a relocated basket.
-  std::vector<std::pair<uint64_t, uint64_t>> storableRuns(uint64_t rs, uint64_t re, uint64_t ps);
   // [rs, re) less the original ranges of relocated baskets (relocatedOrig): the bytes of a fetch's
   // original pieces whose baskets no conversion decodes. All of it when relocatedOrig is not built.
   std::vector<std::pair<uint64_t, uint64_t>> notRelocated(uint64_t rs, uint64_t re);
@@ -1801,18 +1799,21 @@ struct OrigFetched {
 };
 
 // The original bytes a part fetched, to the reader's buffers; with `keep`, the byte cache keeps
-// them -- except pages wholly inside a relocated basket, which a reader of this layout never needs
-// (a copy tool reading everything would otherwise store every basket a second time).
+// their whole pages, as a byte-cache miss's: the next read of them is served locally. That holds
+// for the original bytes of a relocated basket too, which no basket of the layout is read from but
+// a reader of byte ranges may read (one that merges nearby baskets into one read spans them): kept
+// as asked for, they serve its next pass. A file read directly keeps only the pages without data.
 void serveOriginalPieces(const std::shared_ptr<ColdRequest>& req,
                          const std::vector<OrigFetched>& origs, bool keep) {
   auto& st = req->st;
+  const bool direct = req->cf->direct();
   for (const auto& o : origs) {
     const auto& p = req->origPieces[o.it.index];
     std::memcpy(p.dest, o.buf->data() + (p.off - o.it.rs), p.len);
     if (!keep)
       continue;
-    auto runs = req->cf->storableRuns(o.it.rs, o.it.re, req->entry->pageSize());
-    if (req->cf->direct())
+    std::vector<std::pair<uint64_t, uint64_t>> runs{{o.it.rs, o.it.re}};
+    if (direct)
       runs = withoutData(runs, *req->cf->rule, req->entry->pageSize());
     if (!runs.empty()) {
       auto entry = req->entry;
@@ -2591,9 +2592,9 @@ void serveRequest(const std::shared_ptr<ColdRequest>& req) {
     std::sort(req->extra.begin(), req->extra.end());
   }
 
-  // Which original pages are worth keeping needs every relocated basket's
-  // range: known before any of what is fetched arrives, on this thread.
-  if (!req->claimed.empty() || !req->origPieces.empty())
+  // The check of the original bytes fetched (check_origin_integrity) leaves out every relocated
+  // basket's range: known before any of what is fetched arrives, on this thread.
+  if (req->checkMap && !req->origPieces.empty())
     cf.ensureRelocatedOrig();
 
   // What to fetch: claimed baskets the byte cache does not hold, and original
@@ -3310,35 +3311,6 @@ std::vector<std::pair<uint64_t, uint64_t>> ColdFill::notRelocated(uint64_t rs, u
     }
   if (at < re)
     out.emplace_back(at, re);
-  return out;
-}
-
-std::vector<std::pair<uint64_t, uint64_t>> ColdFill::storableRuns(uint64_t rs, uint64_t re,
-                                                                  uint64_t ps) {
-  // Built before the fetch was issued (ensureRelocatedOrig: this may be an
-  // XrdCl callback thread, which must not read the disk); if it could not be,
-  // nothing is dead and every page is kept, which is never wrong.
-  std::shared_ptr<const std::vector<std::pair<uint64_t, uint64_t>>> rel;
-  {
-    std::lock_guard<std::mutex> g(mu);
-    rel = relocatedOrig;
-  }
-  static const std::vector<std::pair<uint64_t, uint64_t>> none;
-  const auto& relocated = rel ? *rel : none;
-  std::vector<std::pair<uint64_t, uint64_t>> out;
-  for (uint64_t p = rs; p < re; p += ps) {
-    const uint64_t pe = std::min(re, p + ps);
-    // Is [p, pe) inside the relocated baskets? (The head is always kept: ROOT
-    // reads it as one block, and a hole there sends every open to the origin.)
-    auto it = std::upper_bound(relocated.begin(), relocated.end(), std::make_pair(p, UINT64_MAX));
-    const bool dead = p >= kKeepHead && it != relocated.begin() && std::prev(it)->second >= pe;
-    if (dead)
-      continue;
-    if (!out.empty() && out.back().second == p)
-      out.back().second = pe;
-    else
-      out.emplace_back(p, pe);
-  }
   return out;
 }
 
