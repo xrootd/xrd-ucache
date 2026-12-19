@@ -53,10 +53,16 @@ TEST(Crc32c, HwThreeWayAgreesAtEveryEdge) {
   if (!detail::crc32cHwAvailable())
     GTEST_SKIP() << "no hardware CRC32C in this build";
   auto buf = test::randomBytes(3 * 3 * 8192 + 4 * 768 + 64, 7);
+  // The lengths at the edges only (a few hundred: a coverage build counts every step of the
+  // instruction, and gcov's counters must stay far below 2^32): no blocks, one block of three
+  // parts of 8192, two, each with up to three blocks of three parts of 256 after them, and a tail
+  // of every length from 0 to 31 bytes around each.
   std::vector<size_t> lens;
-  for (size_t base : {size_t{0}, size_t{768}, size_t{3 * 8192}, size_t{2 * 3 * 8192}})
-    for (size_t extra = 0; extra < 3 * 768 + 24; ++extra)
-      lens.push_back(base + extra);
+  for (size_t base : {size_t{0}, size_t{3 * 8192}, size_t{2 * 3 * 8192}})
+    for (size_t edge : {size_t{0}, size_t{768}, size_t{1536}, size_t{2304}})
+      for (size_t d = 0; d < 32; ++d)
+        if (edge + d >= 8)
+          lens.push_back(base + edge + d - 8);
   for (int shift = 0; shift < 8; ++shift)
     for (size_t n : lens) {
       if (shift + n > buf.size())
