@@ -4,7 +4,7 @@
 // offsets, among them the original bytes of baskets the replica relocated, which a reader of byte
 // ranges reads (one that merges nearby baskets into one read spans them).
 //
-//   warm_offline_probe <plugin library> <replica_fixture.root>
+//   warm_offline_probe <plugin library> <replica_fixture.root> [<ucache command>]
 //
 // Self-contained, with no server: the origin is a local file (root://local//abs/path), copied
 // into a directory the probe makes (under TMPDIR, else /tmp) beside a plug-in conf binding the
@@ -20,7 +20,10 @@
 //         128 KiB, one read across three whole baskets of three branches;
 //   originals-first: the same reads, the original bytes first: the baskets those reads cover
 //         whole are then converted from the copy the cache holds, which must not take away the
-//         pages the job asked for.
+//         pages the job asked for;
+//   swept (with the ucache command given): the replica-first cold run, then `ucache recompress`:
+//         a sweep, which lets go of the originals of what it converts and of nothing the job asked
+//         for.
 // In each, every read of the cold run succeeds and the original bytes are the file's; the probe
 // checks the cache holds the file's slot store and moves the file away (the origin is gone); the
 // warm run makes the same reads (the replica region to the end its handle is shown): every read
@@ -314,6 +317,28 @@ bool phase(const std::string& self, const std::string& run, const std::string& u
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+// `ucache recompress`, with the environment set up (no terminal: it asks nothing).
+bool sweep(const std::string& cli, const std::string& name) {
+  std::fflush(stdout);
+  const pid_t pid = ::fork();
+  if (pid < 0)
+    return false;
+  if (pid == 0) {
+    const int null = ::open("/dev/null", O_RDWR);
+    if (null >= 0) {
+      ::dup2(null, 0);
+      ::dup2(null, 1);
+    }
+    ::execl(cli.c_str(), cli.c_str(), "recompress", static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  int st = 0;
+  ::waitpid(pid, &st, 0);
+  const bool ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+  check(ok, name + ": the sweep (ucache recompress) ran");
+  return ok;
+}
+
 int removeOne(const char* path, const struct ::stat*, int, struct FTW*) {
   return ::remove(path);
 }
@@ -323,10 +348,12 @@ int removeOne(const char* path, const struct ::stat*, int, struct FTW*) {
 int main(int argc, char** argv) {
   if (argc == 6 && std::strcmp(argv[1], "--phase") == 0)
     return runPhase(argv[2], argv[3], argv[4], std::strcmp(argv[5], "originals-first") == 0);
-  if (argc != 3) {
-    std::fprintf(stderr, "usage: %s <plugin library> <replica_fixture.root>\n", argv[0]);
+  if (argc != 3 && argc != 4) {
+    std::fprintf(stderr, "usage: %s <plugin library> <replica_fixture.root> [<ucache command>]\n",
+                 argv[0]);
     return 3;
   }
+  const std::string cli = argc == 4 ? argv[3] : "";
   char self[PATH_MAX], fixture[PATH_MAX];
   if (!::realpath(argv[0], self) || !::realpath(argv[2], fixture)) {
     std::fprintf(stderr, "warm_offline_probe: SETUP, cannot resolve %s or %s\n", argv[0], argv[2]);
@@ -359,8 +386,13 @@ int main(int argc, char** argv) {
     ::unsetenv(n.c_str());
 
   bool ok = true;
-  for (const bool originalsFirst : {false, true}) {
-    const std::string name = originalsFirst ? "originals-first" : "replica-first",
+  for (const int sc : {0, 1, 2}) {
+    const bool originalsFirst = sc == 1, swept = sc == 2;
+    if (swept && cli.empty())
+      continue;
+    const std::string name = swept            ? "swept"
+                             : originalsFirst ? "originals-first"
+                                              : "replica-first",
                       dir = top + "/" + name, conf = dir + "/conf", cache = dir + "/cache",
                       data = dir + "/data", path = data + "/replica.root";
     if (::mkdir(dir.c_str(), 0755) != 0 || ::mkdir(conf.c_str(), 0755) != 0 ||
@@ -379,6 +411,8 @@ int main(int argc, char** argv) {
     bool sok = phase(self, "cold, " + name, url, fixture, originalsFirst);
     const bool store = cacheHasSlotStore(cache);
     check(store, name + ": the cold run made the file's replica (a slot store in the cache)");
+    if (swept)
+      sok = sweep(cli, name) && sok;
     // The origin is gone.
     const bool gone = ::rename(path.c_str(), (path + ".gone").c_str()) == 0;
     check(gone, name + ": the file is moved away");

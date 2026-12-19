@@ -173,7 +173,8 @@ if(UCACHE_BUILD_PLUGIN)
     target_include_directories(ucache-warm-offline-probe SYSTEM PRIVATE ${XRDCL_INCLUDE_DIR})
     target_link_libraries(ucache-warm-offline-probe PRIVATE ${XRDCL_LIBRARY})
     add_test(NAME warm-offline COMMAND ucache-warm-offline-probe $<TARGET_FILE:XrdClUCache>
-                                       ${CMAKE_CURRENT_SOURCE_DIR}/data/replica_fixture.root)
+                                       ${CMAKE_CURRENT_SOURCE_DIR}/data/replica_fixture.root
+                                       $<TARGET_FILE:ucache>)
     set_tests_properties(warm-offline PROPERTIES TIMEOUT 120)
   endif()
   add_executable(ucache-plugin-fuzz integration/plugin_fuzz.cc)

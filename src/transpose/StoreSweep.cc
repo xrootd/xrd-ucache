@@ -79,15 +79,19 @@ class SweepMaps : public StoreMaps {
   void onMapMade(uint64_t storedBytes) override { mapBytes += storedBytes; }
 };
 
-// The converted slots' originals, let go of by the byte cache: the whole pages
-// they cover, a page shared with anything else kept.
-uint64_t releaseConverted(SweepMaps& sm, FileEntry& entry) {
+// The originals of the slots this sweep converted (`mine`), let go of by the byte
+// cache: the whole pages they cover, a page shared with anything else kept. Only
+// those: the original of a slot converted before was let go of then, so what the
+// byte cache holds of it now was read since, at its original offset, by a job
+// shown the file's own layout (a reader of byte ranges), and that job's next run
+// is served it without the origin.
+uint64_t releaseConverted(SweepMaps& sm, FileEntry& entry, const std::vector<uint8_t>& mine) {
   struct R {
     uint64_t a, b;
   };
   std::vector<R> conv;
   for (uint32_t i = 0; i < sm.nSlots(); ++i)
-    if (sm.have[i] && sm.entries[i].kind != SlotEntry::kKept) {
+    if (mine[i] && sm.have[i] && sm.entries[i].kind != SlotEntry::kKept) {
       const FillSlot& s = sm.slot(i);
       conv.push_back({s.origSeek, s.origSeek + s.origLen});
     }
@@ -269,6 +273,7 @@ SweepResult sweepFile(CacheStore& cs, const Config& cfg, IOBackend& io, const Ur
   // Convert, in slot order, what is cached and not stored. (The outcome is
   // decided at the end; until then only a stop sets it.)
   res.outcome = O::kAlready;
+  std::vector<uint8_t> mine(n, 0); // the slots this sweep committed, converted
   std::vector<SlotRecord> recs;
   uint64_t recBytes = 0;
   bool stop = false;
@@ -301,6 +306,8 @@ SweepResult sweepFile(CacheStore& cs, const Config& cfg, IOBackend& io, const Ur
         if (e.kind == SlotEntry::kKept) {
           ++res.kept;
         } else {
+          if (e.slot < n)
+            mine[e.slot] = 1;
           ++res.converted;
           res.outBytes += e.len;
           res.inBytes += sm.slot(e.slot).origLen;
@@ -381,7 +388,7 @@ SweepResult sweepFile(CacheStore& cs, const Config& cfg, IOBackend& io, const Ur
         ++res.unreadable;
   }
   if (!cfg.recompressKeepOriginals && res.outcome != O::kFailed)
-    res.releasedBytes = releaseConverted(sm, *entry);
+    res.releasedBytes = releaseConverted(sm, *entry, mine);
   if (res.outcome != O::kFailed) {
     res.mapMade = sm.makeMapNow(/*atExit=*/false, /*sweep=*/true);
     res.storedBytes += sm.mapBytes;
