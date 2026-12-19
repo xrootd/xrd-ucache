@@ -320,34 +320,42 @@ TEST(StoreSweep, AnUnnamedCodecIsNamedByACachedBasketUnlessALayoutWasShown) {
 // A sweep lets go of the originals of what it converts, and of nothing else: the original of a slot
 // converted before was let go of then, so what the byte cache holds of it now was read since, at
 // its original offset, by a job shown the file's own layout (a reader of byte ranges), and stays
-// for that job's next run, which may have no origin. The fixture's baskets lie past the file's
-// first 128 KiB, which is never let go of: Jet_pt basket 14 is [172901, 188189).
+// for that job's next run, which may have no origin. With 4 KiB pages and with macOS's 16 KiB: the
+// page taken is the first whole one inside the fixture's converted baskets from Jet_pt basket 14
+// ([172901, 188189), Jet_eta 14 after it to 204870), past the file's first 128 KiB, which is never
+// let go of.
 TEST(StoreSweep, ASweepLetsGoOfTheOriginalsOfWhatItConvertsOnly) {
-  Fixture f("replica_fixture.root", {"lzma", "zlib"});
-  ASSERT_FALSE(f.file.empty());
-  f.cache(f.file.size());
-  auto holds = [&f](uint64_t off, uint64_t n) {
-    CacheStore cs(f.io, f.cfg);
-    auto e = cs.open(f.key, f.file.size());
-    return e && e->hasRange(off, n);
-  };
-  const uint64_t off = 176128, n = 8192; // whole pages inside Jet_pt basket 14
-  ASSERT_TRUE(holds(off, n));
-  SweepResult r = f.sweep();
-  ASSERT_EQ(r.outcome, SweepResult::Outcome::kConverted) << r.note;
-  EXPECT_GT(r.releasedBytes, 0u);
-  EXPECT_FALSE(holds(off, n)); // converted by this sweep: its original went
-  // A job shown the layout reads those bytes at their original offset: the byte cache keeps them.
-  {
-    CacheStore cs(f.io, f.cfg);
-    auto e = cs.open(f.key, f.file.size());
-    ASSERT_TRUE(e);
-    e->writePages(off, n, f.file.data() + off);
-    e->flushMeta(true);
+  for (const uint32_t ps : {4096u, 16384u}) {
+    SCOPED_TRACE("page size " + std::to_string(ps));
+    Fixture f("replica_fixture.root", {"lzma", "zlib"});
+    ASSERT_FALSE(f.file.empty());
+    f.cfg.pageSize = ps;
+    f.cache(f.file.size());
+    auto holds = [&f](uint64_t off, uint64_t n) {
+      CacheStore cs(f.io, f.cfg);
+      auto e = cs.open(f.key, f.file.size());
+      return e && e->hasRange(off, n);
+    };
+    const uint64_t off = (172901 + ps - 1) / ps * ps, n = ps;
+    ASSERT_LE(off + n, 204870u);
+    ASSERT_TRUE(holds(off, n));
+    SweepResult r = f.sweep();
+    ASSERT_EQ(r.outcome, SweepResult::Outcome::kConverted) << r.note;
+    EXPECT_GT(r.releasedBytes, 0u);
+    EXPECT_FALSE(holds(off, n)); // converted by this sweep: its original went
+    // A job shown the layout reads those bytes at their original offset: the byte cache keeps them.
+    {
+      CacheStore cs(f.io, f.cfg);
+      auto e = cs.open(f.key, f.file.size());
+      ASSERT_TRUE(e);
+      ASSERT_EQ(e->pageSize(), ps);
+      e->writePages(off, n, f.file.data() + off);
+      e->flushMeta(true);
+    }
+    ASSERT_TRUE(holds(off, n));
+    SweepResult again = f.sweep();
+    EXPECT_EQ(again.outcome, SweepResult::Outcome::kAlready) << again.note;
+    EXPECT_EQ(again.releasedBytes, 0u);
+    EXPECT_TRUE(holds(off, n)); // converted before: what is held now stays
   }
-  ASSERT_TRUE(holds(off, n));
-  SweepResult again = f.sweep();
-  EXPECT_EQ(again.outcome, SweepResult::Outcome::kAlready) << again.note;
-  EXPECT_EQ(again.releasedBytes, 0u);
-  EXPECT_TRUE(holds(off, n)); // converted before: what is held now stays
 }
