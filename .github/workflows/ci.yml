@@ -142,7 +142,7 @@ jobs:
   # real client stack and a real origin, and is validated on hardware instead.
   # The `bench` storage self-test does not exist here (see src/cli/CMakeLists.txt).
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: codec libraries (build + test the transposer too)

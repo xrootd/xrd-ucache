@@ -127,7 +127,7 @@ jobs:
   # is shipped. A separate job, so a macOS failure never holds up the EL9
   # packages; workflow_dispatch builds and uploads it for testing.
   package-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       XRD_VER: 5.6.4
       XRD_PREFIX: /Users/runner/xrootd-5.6.4
