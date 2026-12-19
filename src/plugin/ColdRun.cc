@@ -30,18 +30,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <optional>
 #include <chrono>
 #include <condition_variable>
-#include <future>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
+#include <map>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -288,6 +289,53 @@ class ColdFill : public tp::StoreMaps, public std::enable_shared_from_this<ColdF
   // Is page `pg` wholly inside baskets that are committed and converted -- so
   // the byte cache's copy of it serves nothing? Caller holds mu.
   bool pageDeadLocked(uint64_t pg, uint64_t ps);
+  // The original bytes a reader of this layout asked for in this process, at
+  // their original offsets (start -> end, merged; under mu): a conversion from
+  // the byte cache's copy of a basket leaves their pages there, so a job that
+  // reads byte ranges is served them again with no origin (noteAsked).
+  std::map<uint64_t, uint64_t> asked;
+  void noteAsked(uint64_t a, uint64_t b) {
+    if (a >= b)
+      return;
+    std::lock_guard<std::mutex> g(mu);
+    auto it = asked.upper_bound(a);
+    if (it != asked.begin() && std::prev(it)->second >= a) {
+      --it;
+      a = it->first;
+      b = std::max(b, it->second);
+      it = asked.erase(it);
+    }
+    while (it != asked.end() && it->first <= b) {
+      b = std::max(b, it->second);
+      it = asked.erase(it);
+    }
+    asked.emplace(a, b);
+  }
+  // `runs` less the pages of what was asked for (asked, rounded out to pages of `ps`). Caller
+  // holds mu.
+  std::vector<std::pair<uint64_t, uint64_t>>
+  withoutAskedLocked(const std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_t ps) const {
+    std::vector<std::pair<uint64_t, uint64_t>> out;
+    for (const auto& [a, b] : runs) {
+      uint64_t at = a;
+      auto it = asked.upper_bound(a);
+      if (it != asked.begin())
+        --it; // the one before may reach into the run
+      for (; it != asked.end() && at < b; ++it) {
+        const uint64_t x = it->first / ps * ps, y = (it->second + ps - 1) / ps * ps;
+        if (x >= b)
+          break;
+        if (y <= at)
+          continue;
+        if (x > at)
+          out.emplace_back(at, x);
+        at = std::max(at, y);
+      }
+      if (at < b)
+        out.emplace_back(at, b);
+    }
+    return out;
+  }
 
   std::mutex commitMu; // one commit of this file at a time in this process
   std::atomic<bool> commitQueued{false};
@@ -2309,6 +2357,7 @@ void classify(const std::shared_ptr<ColdRequest>& req, std::vector<uint32_t>& ne
         if (inWindow)
           continue;
         const uint64_t n = next - pos;
+        cf.noteAsked(pos, pos + n); // kept by a conversion from the byte cache's copy (commit)
         if (!(req->entry->hasRange(pos, n) && req->entry->readCached(pos, n, d)))
           req->origPieces.push_back({pos, n, d});
         pos += n;
@@ -3645,7 +3694,8 @@ void ColdFill::commit() try {
     apply(reApply, /*foreign=*/false);
   // Converted baskets that touch are released as one range, so a page they
   // share goes too -- and so does a page one of them shares with a basket
-  // committed earlier. The file's first 128 KiB never does.
+  // committed earlier. The file's first 128 KiB never does, nor a page a reader
+  // of this layout asked for at its original offset.
   std::sort(punch.begin(), punch.end());
   std::vector<std::pair<uint64_t, uint64_t>> runs;
   for (const auto& [a, b] : punch) {
@@ -3664,6 +3714,10 @@ void ColdFill::commit() try {
       if (b % ps && b < L.originSize && pageDeadLocked(b / ps, ps))
         b = std::min<uint64_t>(b + (ps - b % ps), L.originSize);
     }
+    // ... except the pages a reader of this layout asked for at their original offsets: a job
+    // that reads byte ranges reads them again, and a cold run is all it may have the origin for.
+    if (!asked.empty())
+      runs = withoutAskedLocked(runs, ps);
   }
   for (auto [a, b] : runs) {
     a = std::max<uint64_t>(a, kKeepHead);

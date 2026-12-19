@@ -166,6 +166,16 @@ if(UCACHE_BUILD_PLUGIN)
   target_link_libraries(ucache-local-probe PRIVATE ${XRDCL_LIBRARY})
   add_test(NAME local-files COMMAND ucache-local-probe $<TARGET_FILE:XrdClUCache>)
   set_tests_properties(local-files PROPERTIES TIMEOUT 120)
+  # A cold run is enough: a file with a replica, read once, is read again with its origin gone
+  # (root://local, no server). Needs the replica tier, which needs the codecs.
+  if (TARGET ucache-transpose)
+    add_executable(ucache-warm-offline-probe integration/warm_offline_probe.cc)
+    target_include_directories(ucache-warm-offline-probe SYSTEM PRIVATE ${XRDCL_INCLUDE_DIR})
+    target_link_libraries(ucache-warm-offline-probe PRIVATE ${XRDCL_LIBRARY})
+    add_test(NAME warm-offline COMMAND ucache-warm-offline-probe $<TARGET_FILE:XrdClUCache>
+                                       ${CMAKE_CURRENT_SOURCE_DIR}/data/replica_fixture.root)
+    set_tests_properties(warm-offline PROPERTIES TIMEOUT 120)
+  endif()
   add_executable(ucache-plugin-fuzz integration/plugin_fuzz.cc)
   target_include_directories(ucache-plugin-fuzz SYSTEM PRIVATE ${XRDCL_INCLUDE_DIR})
   target_link_libraries(ucache-plugin-fuzz PRIVATE ${XRDCL_LIBRARY})
