@@ -11,6 +11,14 @@ Recompression stays off unless you turn it on. Nothing is published unless you
 run `ucache publish`. Any XRootD 5.6 or newer 5.x client works; 6.x from
 v0.21.0.
 
+### v1.5.3 — 2026-12-20
+- Recompressed files: a first run is enough. Byte ranges a job reads at
+  their original offsets are kept, so later runs work without a connection
+  to the origin, also after `ucache recompress`.
+- Reading recompressed files takes less CPU.
+- `replica_direct_io = on` reads recompressed files past the page cache,
+  worth it when they do not fit in memory. Off by default.
+
 ### v1.5.2 — 2026-10-23
 - Bug fix, clean job exit: a job can end while uCache is still
   finishing work in the background.
