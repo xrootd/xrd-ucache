@@ -206,6 +206,7 @@ class ColdFill : public tp::StoreMaps, public std::enable_shared_from_this<ColdF
   // entry, storeGone, mu, handles and the maps: StoreMaps.h.
   bool keepOriginals = false;
   std::atomic<bool> directRefusalNoted{false}; // replica_direct_io refused: said once per file
+  bool stagedAny = false;      // under mu: this process converted something of the file to keep
   bool completeChunks = false; // complete_chunks (Config.h)
   // complete_chunks: each branch's basket entry starts (basketEntry: basket i covers entries
   // [i], [i+1]) and the tree's cluster starts (the tree's entries last), from the tree record the
@@ -3157,6 +3158,7 @@ void ColdFill::stage(uint32_t i, uint8_t kind, Rec rec, bool fromCache, bool kee
       releaseMemLocked(s); // a file read directly: nothing of it is kept
       keep = false;
     } else if (!s.inStore) { // someone committed it meanwhile: theirs serves
+      stagedAny = true;
       releaseMemLocked(s); // staged twice: the newer record replaces the older
       s.kind = kind;
       s.held = false;
@@ -4016,9 +4018,11 @@ void coldDetach(const std::shared_ptr<ColdFill>& cf) {
     bool maps;
     {
       std::lock_guard<std::mutex> g(cf->mu);
-      maps = !cf->mapsOff && !cf->mapsImpossible;
+      maps = cf->mapAfterCloseLocked(wallSeconds(), mapTiming().closeDelayMs, cf->stagedAny);
     }
-    if (maps) // decided once that commit is in, unless the file is opened again
+    // The step holds the file's whole state until it has run: taken only when it may have a map
+    // to make (decided once that commit is in), never for a file only read from its replica.
+    if (maps)
       cf->queueMap(mapTiming().closeDelayMs);
   }
 }

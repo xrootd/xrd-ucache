@@ -173,3 +173,30 @@ TEST(StoreMaps, AReplacedStoresMapKeepsItsPlaceWhileInUse) {
   EXPECT_FALSE(refused);
   EXPECT_EQ(upto, UINT64_MAX);
 }
+
+// The state of a file (megabytes) outlives its last close only for a map that can be made: one due
+// by the time the step runs, or one this process's own conversions may make due.
+TEST(StoreMaps, OnlyAMapThatMayBeDueKeepsAFilesStateAfterItsLastClose) {
+  const uint64_t now = 1790000000, delayMs = 2000;
+  BareMaps s;
+  s.convertedBytes = 100 << 20;
+  EXPECT_FALSE(s.mapAfterCloseLocked(now, delayMs, true)) << "maps are off for the file";
+  s.mapsOff = false;
+  EXPECT_TRUE(s.mapAfterCloseLocked(now, delayMs, false)) << "converted, and no map yet: due";
+  StoreMaps::MapPlace m;
+  m.head.covered = s.convertedBytes;
+  m.head.madeS = now - 10 * mapTiming().intervalS;
+  s.maps.push_back(m);
+  EXPECT_FALSE(s.mapAfterCloseLocked(now, delayMs, false)) << "the newest map covers everything";
+  EXPECT_TRUE(s.mapAfterCloseLocked(now, delayMs, true)) << "this process's commit may add to it";
+  s.convertedBytes *= 2;
+  EXPECT_TRUE(s.mapAfterCloseLocked(now, delayMs, false)) << "half of it in no map: due";
+  s.maps.back().head.madeS = now - mapTiming().intervalS + 2;
+  EXPECT_TRUE(s.mapAfterCloseLocked(now, delayMs, false)) << "due when the step runs";
+  s.maps.back().head.madeS = now - mapTiming().intervalS + 60;
+  EXPECT_FALSE(s.mapAfterCloseLocked(now, delayMs, false))
+      << "due a minute from now: a later open's";
+  s.maps.back().head.madeS = now - 10 * mapTiming().intervalS;
+  s.mapsImpossible = true;
+  EXPECT_FALSE(s.mapAfterCloseLocked(now, delayMs, true)) << "no map can be made of the file";
+}

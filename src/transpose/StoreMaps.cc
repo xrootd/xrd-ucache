@@ -188,6 +188,15 @@ int64_t StoreMaps::mapDueLocked(uint64_t now, bool atExit) const {
   return static_cast<int64_t>(at - now);
 }
 
+bool StoreMaps::mapAfterCloseLocked(uint64_t now, uint64_t delayMs, bool mayCommit) const {
+  if (mapsOff || mapsImpossible)
+    return false;
+  if (mayCommit)
+    return true;
+  const int64_t due = mapDueLocked(now, /*atExit=*/true);
+  return due >= 0 && static_cast<uint64_t>(due) <= delayMs / 1000 + 1; // whole seconds, rounded up
+}
+
 uint64_t StoreMaps::freePlaceLocked(uint64_t len, uint64_t now, const InUseRecord& inUse,
                                    uint64_t& retryS) const {
   // A map replaced by a newer one keeps its place while it is in use: handed

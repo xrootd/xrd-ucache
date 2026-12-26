@@ -189,6 +189,12 @@ class StoreMaps : public StoredLayout {
   // Seconds until a map may be made (0: now), or -1 when none is wanted.
   // `atExit`: this process is done with the file whatever its handles say.
   int64_t mapDueLocked(uint64_t now, bool atExit) const;
+  // The process's last handle of the file closed: is the step made `delayMs` later, which makes a
+  // map, worth keeping the file's state in memory for? Only when a map falls due by then, or
+  // `mayCommit`: this process converted something of the file, whose commit may make one due.
+  // Else the step would find nothing to do, and the state (megabytes a file; a file opened again
+  // builds its own) is let go of at the close.
+  bool mapAfterCloseLocked(uint64_t now, uint64_t delayMs, bool mayCommit) const;
   // An explicit sweep's rule: a map whenever the newest one does not hold
   // what the store does, unless another process converted the file within
   // the quiet period (the map is left to it) or no map is to be made.
