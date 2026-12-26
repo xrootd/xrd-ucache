@@ -11,6 +11,10 @@ Recompression stays off unless you turn it on. Nothing is published unless you
 run `ucache publish`. Any XRootD 5.6 or newer 5.x client works; 6.x from
 v0.21.0.
 
+### v1.5.4 — 2026-12-26
+- Jobs that open many recompressed files need less memory: a file only
+  read from the cache frees its memory when it is closed.
+
 ### v1.5.3 — 2026-12-20
 - Recompressed files: a first run is enough. Byte ranges a job reads at
   their original offsets are kept, so later runs work without a connection
