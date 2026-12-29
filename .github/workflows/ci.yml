@@ -141,7 +141,10 @@ jobs:
   # Build-and-test only, deliberately: reading root:// through the plugin needs a
   # real client stack and a real origin, and is validated on hardware instead.
   # The `bench` storage self-test does not exist here (see src/cli/CMakeLists.txt).
+  # Not in the scheduled run: that one is for the long fuzz and the crash loop, which do
+  # not run here, and GitHub often has no Mac free then, which failed the whole run.
   build-macos:
+    if: github.event_name != 'schedule'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
